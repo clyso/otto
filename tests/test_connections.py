@@ -1,0 +1,597 @@
+# Copyright (C) 2025 Clyso
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+import argparse
+import contextlib
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import ClassVar
+from unittest import mock
+
+import clyso.ceph.ai.pg as pg
+import clyso.ceph.otto as otto
+import clyso.ceph.otto.connections as c
+
+PINNED = "11111111-1111-1111-1111-111111111111"
+OTHER = "22222222-2222-2222-2222-222222222222"
+
+
+def _done(rc: int, out: str = "", err: str = "") -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess([], rc, stdout=out, stderr=err)
+
+
+class FakeCeph:
+    """Stands in for _run_ceph: answers `fsid` and the mon KV store, records calls."""
+
+    def __init__(self, fsid=PINNED, name=None):
+        self.fsid, self.name, self.calls = fsid, name, []
+        self.get_error = None  # e.g. 13: the name cannot be read
+
+    def __call__(self, entry, *args):
+        self.calls.append(args)
+        if args == ("fsid",):
+            return (
+                _done(0, self.fsid + "\n") if self.fsid else _done(1, err="timed out")
+            )
+        if args[:2] == ("config-key", "get"):
+            if self.get_error:
+                return _done(self.get_error, err="Error EACCES: access denied")
+            return _done(0, self.name + "\n") if self.name else _done(2, err="ENOENT")
+        if args[:2] == ("config-key", "set"):
+            self.name = args[3]
+            return _done(0)
+        raise AssertionError(args)
+
+
+class OttoTestCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        env = mock.patch.dict(
+            os.environ, {"OTTO_CONFIG": str(self.dir / "clusters.ini")}, clear=False
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        for var in ("OTTO_CONNECT", "OTTO_CLUSTER", "CEPH_ARGS", "CEPH_CONF"):
+            os.environ.pop(var, None)
+        self.conf = self.dir / "prod.conf"
+        self.conf.write_text("[global]\nmon host = 10.0.0.1\n")
+        self.keyring = self.dir / "prod.keyring"
+        self.keyring.write_text("[client.admin]\n\tkey = AQDsecret==\n")
+        self.ceph = FakeCeph()
+        patch = mock.patch.object(c, "_run_ceph", side_effect=self.ceph)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_cmd(self, func, **args):
+        """Run a command; returns (stdout, stderr). A refusal raises SystemExit."""
+        with (
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            func(argparse.Namespace(**args))
+        return out.getvalue(), err.getvalue()
+
+    def add(self, name="prod", store_name=False, user="client.admin"):
+        return self.run_cmd(
+            c.cmd_add,
+            name=name,
+            conf=str(self.conf),
+            keyring=str(self.keyring),
+            user=user,
+            store_name=store_name,
+        )
+
+
+class TestAdd(OttoTestCase):
+    def test_add_saves_the_live_fsid(self):
+        out, _ = self.add()
+        self.assertIn(f"added 'prod' (fsid {PINNED})", out)
+        entry = c.load()["cluster prod"]
+        self.assertEqual(entry["fsid"], PINNED)
+        self.assertEqual(entry["conf"], str(self.conf))
+        self.assertEqual(os.stat(c.config_path()).st_mode & 0o777, 0o600)
+
+    def test_add_reads_but_never_writes_the_shared_name(self):
+        self.ceph.name = "berlin"
+        out, _ = self.add()
+        self.assertIn("shared name is 'berlin'", out)
+        self.assertNotIn(("config-key", "set", c.NAME_KEY, "prod"), self.ceph.calls)
+
+    def test_store_name_writes_it_only_when_asked_and_not_over_another(self):
+        self.add(store_name=True)
+        self.assertEqual(self.ceph.name, "prod")
+        self.ceph.name = "berlin"
+        with self.assertRaises(SystemExit):
+            self.add(name="prod2", store_name=True)
+        self.assertEqual(self.ceph.name, "berlin")  # never overwritten by add
+
+    def test_an_unreachable_cluster_or_bad_input_is_not_added(self):
+        self.ceph.fsid = None
+        for bad in ({}, {"name": "Prod"}, {"name": "prod\n"}):
+            with self.subTest(bad), self.assertRaises(SystemExit):
+                self.add(**bad)
+        self.assertFalse(c.config_path().exists())
+
+    def test_the_user_must_be_a_ceph_user_with_no_spaces(self):
+        for user in ("admin", "client.admin --conf /etc/ceph/other.conf"):
+            with self.subTest(user), self.assertRaises(SystemExit):
+                self.add(user=user)
+        self.assertFalse(c.config_path().exists())
+
+    def test_a_name_that_cannot_be_read_is_never_overwritten(self):
+        self.ceph.name, self.ceph.get_error = "berlin", 13  # set, but not readable
+        with self.assertRaises(SystemExit):
+            self.add(store_name=True)
+        self.assertEqual(self.ceph.name, "berlin")
+        self.assertFalse(c.config_path().exists())
+        _, err = self.add()  # without --store-name: added, with a warning
+        self.assertIn("could not read the cluster's shared name", err)
+
+
+class TestCheckFsid(OttoTestCase):
+    def setUp(self):
+        super().setUp()
+        self.add()
+
+    def test_a_mismatch_refuses(self):
+        self.ceph.fsid = OTHER  # the conf now points to another cluster
+        with self.assertRaises(SystemExit) as cm:
+            self.run_cmd(lambda _: c.activate_selected_connection("prod"))
+        self.assertEqual(cm.exception.code, 2)
+        self.assertNotIn("CEPH_ARGS", os.environ)
+        self.assertNotIn("OTTO_CLUSTER", os.environ)
+
+    def test_a_match_points_ceph_at_the_cluster(self):
+        os.environ["CEPH_ARGS"] = "--key AQDdummysecret=="
+        _, err = self.run_cmd(lambda _: c.activate_selected_connection("prod"))
+        self.assertEqual(
+            os.environ["CEPH_ARGS"],
+            f"--conf {self.conf} --keyring {self.keyring} --name client.admin",
+        )
+        self.assertEqual(os.environ["OTTO_CLUSTER"], "prod")
+        self.assertEqual(os.environ["CEPH_CONF"], str(self.conf))  # librados tools
+        self.assertEqual(os.environ["OTTO_CONNECT"], "prod")  # an otto started later
+        self.assertNotIn("AQDdummysecret", err)
+
+    def test_an_unreachable_cluster_warns_and_runs(self):
+        self.ceph.fsid = None  # e.g. monitors in trouble: checkup must still run
+        _, err = self.run_cmd(lambda _: c.activate_selected_connection("prod"))
+        self.assertIn("could not check the fsid of 'prod'", err)
+        self.assertEqual(os.environ["OTTO_CLUSTER"], "prod")
+
+
+class TestConfigFile(OttoTestCase):
+    def test_an_unreadable_file_is_never_replaced(self):
+        self.add()
+        before = c.config_path().read_text()
+        c.config_path().chmod(0o000)
+        try:
+            with self.assertRaises(SystemExit):
+                self.add(name="lab")
+        finally:
+            c.config_path().chmod(0o600)
+        self.assertEqual(c.config_path().read_text(), before)  # prod is still there
+
+    def test_hand_edited_values_are_checked_when_read(self):
+        good = {
+            "conf": str(self.conf),
+            "keyring": str(self.keyring),
+            "user": "client.admin",
+            "fsid": PINNED,
+        }
+        for bad in (
+            {"fsid": ""},  # missing
+            {"fsid": "x; rm -rf ~"},  # would reach a printed script
+            {"conf": f"{self.conf} --keyring /other"},  # would split CEPH_ARGS
+            {"user": "admin"},
+            {"name": "Berlin"},
+        ):
+            entry = {k: v for k, v in {**good, **bad}.items() if v}
+            text = "[cluster prod]\n" + "".join(
+                f"{k} = {v}\n" for k, v in entry.items()
+            )
+            c.config_path().write_text(text)
+            with self.subTest(bad), self.assertRaises(SystemExit):
+                self.run_cmd(lambda _: c.activate_selected_connection("prod"))
+
+    def test_a_failed_save_after_a_cluster_rename_says_so(self):
+        self.add()
+        with (
+            mock.patch.object(
+                c.os, "replace", side_effect=OSError(28, "No space left")
+            ),
+            self.assertRaises(SystemExit),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            c.cmd_rename(argparse.Namespace(old="prod", new="tokyo", store_name=True))
+        self.assertIn("the cluster is now called 'tokyo' for everyone", err.getvalue())
+        self.assertIn("cannot write", err.getvalue())
+
+    def test_rename_for_everyone_needs_the_cluster_to_answer(self):
+        self.add()
+        self.ceph.fsid = None
+        with self.assertRaises(SystemExit):
+            self.run_cmd(c.cmd_rename, old="prod", new="tokyo", store_name=True)
+        self.assertIsNone(self.ceph.name)
+        self.assertIn("prod", c.clusters(c.load()))
+
+
+class TestSelection(OttoTestCase):
+    def setUp(self):
+        super().setUp()
+        self.add()
+        self.add(name="lab")
+
+    def activate(self, flag=None):
+        _, err = self.run_cmd(lambda _: c.activate_selected_connection(flag))
+        return os.environ.get("OTTO_CLUSTER"), err
+
+    def test_flag_then_env_then_use(self):
+        self.assertEqual(self.activate(), (None, ""))  # nothing chosen: no check
+        self.run_cmd(c.cmd_use, name="lab")
+        self.assertEqual(self.activate()[0], "lab")
+        os.environ["OTTO_CONNECT"] = "prod"
+        self.assertEqual(self.activate()[0], "prod")
+        self.assertEqual(self.activate("lab")[0], "lab")
+
+    def test_a_cluster_set_with_use_is_named_on_every_command(self):
+        out, _ = self.run_cmd(c.cmd_use, name="lab")
+        self.assertIn("export OTTO_CONNECT=lab", out)  # the per-terminal way
+        self.assertIn("on cluster 'lab' (set with otto use)", self.activate()[1])
+        self.assertNotIn("set with otto use", self.activate("prod")[1])
+
+    def test_use_checks_the_fsid_first(self):
+        self.ceph.fsid = OTHER
+        with self.assertRaises(SystemExit):
+            self.run_cmd(c.cmd_use, name="lab")
+        self.assertIsNone(c._current(c.load()))
+
+    def test_ls_delete_and_rename(self):
+        self.run_cmd(c.cmd_use, name="lab")
+        out, _ = self.run_cmd(c.cmd_ls)
+        self.assertEqual([r.split()[0] for r in out.splitlines()[1:]], ["*", "prod"])
+        self.run_cmd(c.cmd_rename, old="lab", new="lab2", store_name=False)
+        self.assertEqual(c._current(c.load()), "lab2")  # stays selected
+        self.assertIsNone(self.ceph.name)  # not changed in the cluster
+        self.run_cmd(c.cmd_rename, old="lab2", new="lab3", store_name=True)
+        self.assertEqual(self.ceph.name, "lab3")
+        self.run_cmd(c.cmd_delete, name="lab3")
+        self.assertEqual(sorted(c.clusters(c.load())), ["prod"])
+        self.assertIsNone(c._current(c.load()))  # choose again with otto use
+
+
+class TestPassthrough(OttoTestCase):
+    def n(self, *argv):
+        return c.normalize_passthrough_argv(list(argv))
+
+    def test_normalize_passthrough_argv(self):
+        self.assertEqual(self.n("ceph", "-s"), ["ceph", "--", "-s"])
+        self.assertEqual(
+            self.n("-C", "a", "ceph", "-s"), ["-C", "a", "ceph", "--", "-s"]
+        )
+        self.assertEqual(
+            self.n("--connect=a", "exec", "rbd", "ls"),
+            ["--connect=a", "exec", "--", "rbd", "ls"],
+        )
+        self.assertEqual(self.n("ceph", "--", "-s"), ["ceph", "--", "-s"])
+        self.assertEqual(self.n("checkup", "-s"), ["checkup", "-s"])
+        self.assertEqual(self.n("exec", "--help"), ["exec", "--help"])
+        self.assertEqual(self.n("ceph", "--help"), ["ceph", "--", "--help"])
+        # ceph's own option, not -C/--connect
+        self.assertEqual(
+            self.n("ceph", "--connect-timeout", "5", "health"),
+            ["ceph", "--", "--connect-timeout", "5", "health"],
+        )
+        for flag in ("-C", "--connect", "--connect=b", "-Cb"):
+            with self.subTest(flag), self.assertRaises(SystemExit):
+                self.run_cmd(lambda _, f=flag: self.n("ceph", f, "b", "fsid"))
+
+    def test_exec_runs_only_on_a_selected_cluster(self):
+        proc = mock.Mock()
+        proc.wait.return_value = 3
+        with mock.patch.object(c.subprocess, "Popen", return_value=proc) as popen:
+            with self.assertRaises(SystemExit) as cm:
+                self.run_cmd(c._cmd_exec, rest=["rados", "lspools"])
+            popen.assert_not_called()
+            self.assertEqual(cm.exception.code, 1)
+            os.environ["OTTO_CLUSTER"] = "prod"
+            with self.assertRaises(SystemExit) as cm:
+                self.run_cmd(c._cmd_exec, rest=["--", "rados", "lspools"])
+            popen.assert_called_once_with(["rados", "lspools"])
+            self.assertEqual(cm.exception.code, 3)  # the tool's own exit code
+
+    def test_ctrl_c_lets_the_tool_finish_without_a_traceback(self):
+        os.environ["OTTO_CLUSTER"] = "prod"
+        proc = mock.Mock()
+        proc.wait.side_effect = [KeyboardInterrupt, 130]  # Ctrl+C, then it exits
+        with (
+            mock.patch.object(c.subprocess, "Popen", return_value=proc),
+            self.assertRaises(SystemExit) as cm,
+        ):
+            c._cmd_ceph(argparse.Namespace(rest=["-w"]))
+        self.assertEqual(cm.exception.code, 130)  # the tool's status, no traceback
+        proc.kill.assert_not_called()
+
+    def test_a_printed_script_keeps_its_target(self):
+        self.add()
+        self.run_cmd(lambda _: c.activate_selected_connection("prod"))
+        script = "\n".join([*c.script_target_lines(), 'echo "ran: $CEPH_ARGS"'])
+        fake = self.dir / "ceph"  # answers `ceph fsid` like the cluster would
+        fake.write_text('#!/bin/sh\necho "$LIVE"\n')
+        fake.chmod(0o755)
+        env = {**os.environ, "PATH": f"{self.dir}:{os.environ['PATH']}"}
+        for live, ok in ((PINNED, True), (OTHER, False)):
+            r = subprocess.run(  # noqa: S603
+                ["sh", "-c", script],  # noqa: S607
+                env={**env, "LIVE": live},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual("ran: --conf" in r.stdout, ok, live)
+
+    def test_the_upmap_tool_reads_the_selected_cluster(self):
+        # the tool's rados connection must open the conf otto selected (CEPH_CONF),
+        # and /etc/ceph/ceph.conf only when no cluster was selected
+        tool = Path(c.__file__).parent / "tools" / "cern" / "upmap-remapped.py"
+        (self.dir / "rados.py").write_text(
+            "import os\nclass Rados:\n    def __init__(self, conffile):\n"
+            "        open(os.environ['LOG'], 'w').write(conffile)\n"
+            "        os._exit(9)\n"
+        )
+        for ceph_conf, used in (("/c/prod.conf", "/c/prod.conf"), ("", None)):
+            log = self.dir / "log"
+            env = {**os.environ, "PYTHONPATH": str(self.dir), "LOG": str(log)}
+            env["CEPH_CONF"] = ceph_conf
+            subprocess.run(  # noqa: S603
+                [sys.executable, str(tool)],
+                env=env,
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(log.read_text(), used or "/etc/ceph/ceph.conf")
+
+
+class TestSkipConnection(unittest.TestCase):
+    """Only commands that talk to a cluster check it first."""
+
+    def checks_cluster(self, *argv):
+        with contextlib.ExitStack() as stack:
+            activate = stack.enter_context(
+                mock.patch.object(otto, "activate_selected_connection")
+            )
+            for module, handler in (
+                (otto, "subcommand_checkup"),
+                (otto, "subcommand_osd_perf"),
+                (otto, "toolkit_echo"),
+                (otto, "toolkit_help"),
+                (otto, "toolkit_run"),
+                (pg, "pg_distribution"),
+                (c, "_cmd_ceph"),
+                (c, "cmd_ls"),
+                (c, "cmd_use"),
+            ):
+                stack.enter_context(mock.patch.object(module, handler))
+            stack.enter_context(mock.patch.object(sys, "argv", ["otto", *argv]))
+            otto.main()
+        return activate.called
+
+    def test_offline_and_config_commands_skip_it(self):
+        both = ("--osd_tree_json", "t.json", "--pg_dump_json", "p.json")
+        for argv in (
+            ("checkup", "-i", "report.json"),
+            ("osd", "perf", "-f", "perf.json"),
+            ("pg", "distribution", *both),
+            ("toolkit",),
+            ("toolkit", "echo", "x"),
+            ("config", "ls"),
+            ("use", "prod"),
+        ):
+            with self.subTest(argv):
+                self.assertFalse(self.checks_cluster(*argv))
+
+    def test_everything_else_checks_it(self):
+        for argv in (
+            ("checkup",),
+            ("osd", "perf"),
+            ("pg", "distribution", "--pg_dump_json", "p.json"),
+            ("toolkit", "clyso-ceph-diagnostics-collect"),
+            ("ceph", "-s"),
+        ):
+            with self.subTest(argv):
+                self.assertTrue(self.checks_cluster(*argv))
+
+
+class TestErrors(OttoTestCase):
+    """Bad input or a failing cluster: a clear error, no traceback, no change."""
+
+    def refused(self, func, **args):
+        """Run a command that must fail; returns its error text."""
+        with self.assertRaises(SystemExit) as cm:
+            self.run_cmd(func, **args)
+        self.assertNotEqual(cm.exception.code, 0)
+        return self.err
+
+    def run_cmd(self, func, **args):
+        with (
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            try:
+                func(argparse.Namespace(**args))
+            finally:
+                self.err = err.getvalue()
+        return out.getvalue(), self.err
+
+    def test_add_refuses_bad_files_and_a_name_already_added(self):
+        self.add()
+        before = c.config_path().read_text()
+        spaced = self.dir / "my prod.conf"
+        spaced.write_text("[global]\n")
+        for name, conf, why in (
+            ("prod", self.conf, "already added"),
+            ("lab", self.dir / "missing.conf", "not a readable file"),
+            ("lab", spaced, "contains whitespace"),
+        ):
+            with self.subTest(why):
+                err = self.refused(
+                    c.cmd_add,
+                    name=name,
+                    conf=str(conf),
+                    keyring=str(self.keyring),
+                    user="client.admin",
+                    store_name=False,
+                )
+                self.assertIn(why, err)
+        self.assertEqual(c.config_path().read_text(), before)
+
+    def test_a_failed_name_write_saves_nothing(self):
+        def deny_set(entry, *args):
+            if args[:2] == ("config-key", "set"):
+                return _done(13, err="Error EACCES: access denied")
+            return self.ceph(entry, *args)
+
+        with mock.patch.object(c, "_run_ceph", side_effect=deny_set):
+            err = self.refused(
+                c.cmd_add,
+                name="prod",
+                conf=str(self.conf),
+                keyring=str(self.keyring),
+                user="client.admin",
+                store_name=True,
+            )
+        self.assertIn("could not store the name", err)
+        self.assertFalse(c.config_path().exists())
+
+    def test_unknown_or_taken_names_are_refused(self):
+        self.add()
+        self.add(name="lab")
+        self.assertIn(
+            "no cluster called 'nope'", self.refused(c.cmd_delete, name="nope")
+        )
+        self.assertIn("no cluster called 'nope'", self.refused(c.cmd_use, name="nope"))
+        for new, why in (("lab", "already added"), ("Bad", "invalid name")):
+            with self.subTest(new):
+                err = self.refused(c.cmd_rename, old="prod", new=new, store_name=False)
+                self.assertIn(why, err)
+        self.assertEqual(sorted(c.clusters(c.load())), ["lab", "prod"])
+
+    def test_an_unknown_cluster_from_c_or_otto_connect_is_refused(self):
+        self.add()
+        for flag, env in (("nope", None), (None, "nope")):
+            if env:
+                os.environ["OTTO_CONNECT"] = env
+            with self.subTest(flag=flag, env=env):
+                err = self.refused(lambda _, f=flag: c.activate_selected_connection(f))
+                self.assertIn("no cluster called 'nope'", err)
+
+    def test_a_corrupt_config_file_is_a_clear_error(self):
+        c.config_path().write_text("[cluster prod\nconf = /x\n")
+        self.assertIn("is not a valid config file", self.refused(c.cmd_ls))
+
+    def test_ls_with_nothing_added(self):
+        out, _ = self.run_cmd(c.cmd_ls)
+        self.assertIn("no clusters added", out)
+
+    def test_exec_errors_and_exit_codes(self):
+        os.environ["OTTO_CLUSTER"] = "prod"
+        self.assertIn("usage:", self.refused(c._cmd_exec, rest=[]))
+        with self.assertRaises(SystemExit) as cm:
+            self.run_cmd(c._cmd_exec, rest=["no-such-tool-xyz"])
+        self.assertEqual(cm.exception.code, 127)
+        self.assertIn("command not found", self.err)
+        with self.assertRaises(SystemExit) as cm:  # a tool ended by SIGTERM
+            self.run_cmd(c._cmd_exec, rest=["sh", "-c", "kill -TERM $$"])
+        self.assertEqual(cm.exception.code, 128 + 15)
+
+
+class TestRunCeph(unittest.TestCase):
+    """The real _run_ceph, with only subprocess faked."""
+
+    ENTRY: ClassVar[dict] = {
+        "conf": "/c/prod.conf",
+        "keyring": "/c/prod.keyring",
+        "user": "client.ro",
+    }
+
+    def test_the_command_it_runs(self):
+        inherited = {"CEPH_ARGS": "--conf /other.conf", "CEPH_CONF": "/other.conf"}
+        with (
+            mock.patch.dict(os.environ, inherited),
+            mock.patch.object(
+                c.subprocess, "run", return_value=_done(0, PINNED)
+            ) as run,
+        ):
+            self.assertEqual(c.live_fsid(self.ENTRY), (PINNED, ""))
+        env = run.call_args.kwargs["env"]  # ceph would let these override --conf
+        self.assertNotIn("CEPH_ARGS", env)
+        self.assertNotIn("CEPH_CONF", env)
+        cmd = run.call_args.args[0]
+        self.assertEqual(
+            cmd,
+            [
+                "ceph",
+                "--conf",
+                "/c/prod.conf",
+                "--keyring",
+                "/c/prod.keyring",
+                "--name",
+                "client.ro",
+                "--connect-timeout",
+                str(c.TIMEOUT_S),
+                "fsid",
+            ],
+        )
+        self.assertEqual(run.call_args.kwargs["timeout"], c.TIMEOUT_S + 5)
+
+    def test_no_ceph_a_timeout_and_garbage(self):
+        with (
+            mock.patch.object(c.subprocess, "run", side_effect=FileNotFoundError),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+            self.assertRaises(SystemExit) as cm,
+        ):
+            c.live_fsid(self.ENTRY)
+        self.assertEqual(cm.exception.code, 127)
+        self.assertIn("ceph command is not on PATH", err.getvalue())
+        late = subprocess.TimeoutExpired("ceph", 15)
+        with mock.patch.object(c.subprocess, "run", side_effect=late):
+            self.assertEqual(c.live_fsid(self.ENTRY), (None, "timed out"))
+        with mock.patch.object(c.subprocess, "run", return_value=_done(0, "hello")):
+            self.assertEqual(c.live_fsid(self.ENTRY)[0], None)  # not an fsid
+
+    def test_an_invalid_stored_name_is_reported_not_used(self):
+        with mock.patch.object(c.subprocess, "run", return_value=_done(0, "Berlin!")):
+            name, why = c.read_name(self.ENTRY)
+        self.assertIsNone(name)
+        self.assertIn("not a valid name", why)
+
+
+class TestMainPassesTheTarget(unittest.TestCase):
+    """otto -C NAME on the real command line reaches the cluster check."""
+
+    def target(self, *argv):
+        with (
+            mock.patch.object(otto, "activate_selected_connection") as activate,
+            mock.patch.object(c, "_cmd_ceph"),
+            mock.patch.object(sys, "argv", ["otto", *argv]),
+        ):
+            otto.main()
+        return activate.call_args.args[0]
+
+    def test_c_and_connect_forms(self):
+        self.assertEqual(self.target("-C", "prod", "ceph", "-s"), "prod")
+        self.assertEqual(self.target("--connect=prod", "ceph", "-s"), "prod")
+        self.assertEqual(self.target("-Cprod", "ceph", "-s"), "prod")
+        self.assertIsNone(self.target("ceph", "-s"))  # then OTTO_CONNECT / otto use
+
+
+if __name__ == "__main__":
+    unittest.main()

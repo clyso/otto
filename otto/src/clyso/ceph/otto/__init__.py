@@ -21,6 +21,12 @@ from clyso.__version__ import __version__
 from clyso.ceph.ai.cephfs import add_command_cephfs
 from clyso.ceph.ai.rgw import add_command_rgw
 from clyso.ceph.ai.osd.command import OSDPerfCommand
+from clyso.ceph.otto.connections import (
+    activate_selected_connection,
+    add_command_config,
+    add_command_passthrough,
+    normalize_passthrough_argv,
+)
 
 CONFIG_FILE = "otto.yaml"
 
@@ -506,11 +512,19 @@ def main():
         action="version",
         version=f"Otto v{__version__}",
     )
+    parser.add_argument(
+        "-C",
+        "--connect",
+        metavar="NAME",
+        help="run on this cluster (default: $OTTO_CONNECT, then `otto use`)",
+    )
     subparsers.required = True
 
     # # Add a subparser for the 'help' command
     help_parser = subparsers.add_parser("help", help="Show this help message and exit")
-    help_parser.set_defaults(func=lambda args: parser.print_help())
+    help_parser.set_defaults(
+        func=lambda args: parser.print_help(), skip_connection=True
+    )
 
     # create the parser for the "checkup" command
     parser_checkup = subparsers.add_parser(
@@ -531,7 +545,10 @@ def main():
         help="Output format: 'text' (default, honors --summary/--verbose) "
         "or 'json' (machine-readable, full result document)",
     )
-    parser_checkup.set_defaults(func=subcommand_checkup)
+    parser_checkup.set_defaults(
+        func=subcommand_checkup,
+        skip_connection=lambda a: bool(a.ceph_report_json),  # a saved report: offline
+    )
 
     # TODO: add back once we start collecting for this
     # parser_checkup.add_argument(
@@ -571,7 +588,10 @@ def main():
         type=str,
         help="JSON file containing OSD perf dump data to analyze",
     )
-    parser_osd_perf.set_defaults(func=subcommand_osd_perf)
+    parser_osd_perf.set_defaults(
+        func=subcommand_osd_perf,
+        skip_connection=lambda a: bool(a.file),  # a saved perf dump: offline
+    )
 
     # Create the parser for the "pg" related commands
     add_command_pg(subparsers)
@@ -584,6 +604,10 @@ def main():
 
     # Create the parser for the "upmap" command
     add_command_upmap_remapped(subparsers)
+
+    # Multi-cluster: otto config/use, and ceph/exec on the selected cluster
+    add_command_config(subparsers)
+    add_command_passthrough(subparsers)
 
     # HIDE THE PLANNER and PROFILE COMMANDS FOR NOW
 
@@ -634,7 +658,11 @@ def main():
         dest="toolkit_command", help="A selection of useful Ceph Tools", metavar=""
     )
     toolkit_subparsers.required = False
-    parser_toolkit.set_defaults(func=toolkit_help)
+    # Listing and `echo` are local; any other toolkit command checks the cluster.
+    parser_toolkit.set_defaults(
+        func=toolkit_help,
+        skip_connection=lambda a: a.toolkit_command in (None, "echo"),
+    )
 
     parser_echo = toolkit_subparsers.add_parser(
         "echo", help="Display the contents of a script"
@@ -670,5 +698,10 @@ def main():
                 exit(errno.EIO)
 
     # Parse the arguments and call the appropriate function
-    args = parser.parse_args()
+    args = parser.parse_args(normalize_passthrough_argv(sys.argv[1:]))
+    # Check the selected cluster only when this command talks to one:
+    # skip_connection is True, or a function of the arguments (offline files).
+    skip = getattr(args, "skip_connection", False)
+    if not (skip(args) if callable(skip) else skip):
+        activate_selected_connection(args.connect)
     args.func(args)
