@@ -171,12 +171,13 @@ class TestConfigFile(OttoTestCase):
     def test_an_unreadable_file_is_never_replaced(self):
         self.add()
         before = c.config_path().read_text()
-        c.config_path().chmod(0o000)
-        try:
-            with self.assertRaises(SystemExit):
-                self.add(name="lab")
-        finally:
-            c.config_path().chmod(0o600)
+        # fake the error: chmod 000 does not stop root, and CI runs as root
+        denied = PermissionError(13, "Permission denied")
+        with (
+            mock.patch.object(c, "open", side_effect=denied, create=True),
+            self.assertRaises(SystemExit),
+        ):
+            self.add(name="lab")
         self.assertEqual(c.config_path().read_text(), before)  # prod is still there
 
     def test_hand_edited_values_are_checked_when_read(self):
