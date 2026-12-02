@@ -38,11 +38,12 @@
 # Hacked by: Dan van der Ster <daniel.vanderster@cern.ch>
 
 
-import json, subprocess, sys
+import json, os, subprocess, sys
 
 try:
   import rados
-  cluster = rados.Rados(conffile='/etc/ceph/ceph.conf')
+  # otto -C sets CEPH_CONF (and CEPH_ARGS for the keyring and user)
+  cluster = rados.Rados(conffile=os.environ.get('CEPH_CONF') or '/etc/ceph/ceph.conf')
   cluster.connect()
 except:
   use_shell = True
