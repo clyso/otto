@@ -43,8 +43,9 @@ def config_path() -> Path:
 
 
 def load() -> configparser.ConfigParser:
-    """The config file, checked. A missing file is empty; one that exists but
-    cannot be read stops otto, so a later save never replaces it with less."""
+    """The config file. A missing file is empty; one that exists but cannot be
+    read stops otto, so a later save never replaces it with less. Entries are
+    checked when used (_get), so one broken entry never blocks the others."""
     path = config_path()
     cp = configparser.ConfigParser(interpolation=None)
     if path.exists():
@@ -55,10 +56,6 @@ def load() -> configparser.ConfigParser:
             _fail(f"cannot read {path}: {e.strerror or e}")
         except configparser.Error as e:
             _fail(f"{path} is not a valid config file: {e}")
-    for name, entry in clusters(cp).items():
-        problem = _problem(name, entry)
-        if problem:
-            _fail(f"{path}: [cluster {name}] {problem}")
     return cp
 
 
@@ -111,9 +108,20 @@ def clusters(cp: configparser.ConfigParser) -> dict[str, configparser.SectionPro
     }
 
 
-def _get(cp: configparser.ConfigParser, name: str) -> configparser.SectionProxy:
+def _exists(cp: configparser.ConfigParser, name: str) -> None:
     if _section(name) not in cp:
         _fail(f"no cluster called '{name}' (see: otto config ls)")
+
+
+def _get(cp: configparser.ConfigParser, name: str) -> configparser.SectionProxy:
+    """A saved cluster, checked before it is used."""
+    _exists(cp, name)
+    problem = _problem(name, cp[_section(name)])
+    if problem:
+        _fail(
+            f"{config_path()}: [cluster {name}] {problem}; fix it there, "
+            f"or: otto config delete {name}"
+        )
     return cp[_section(name)]
 
 
@@ -162,7 +170,8 @@ def read_name(entry) -> tuple[str | None, str]:
     """(the cluster's shared name, ""), (None, "") when none is stored, or
     (None, why) when it could not be read: never mistake an error for "none"."""
     r = _run_ceph(entry, "config-key", "get", NAME_KEY)
-    if r.returncode == errno.ENOENT:
+    # exit code 2 alone is not enough: other ceph errors can exit with 2 too
+    if r.returncode == errno.ENOENT and "Error ENOENT" in r.stderr:
         return None, ""
     name = r.stdout.strip()
     if r.returncode == 0 and NAME_RE.fullmatch(name):
@@ -213,7 +222,6 @@ def selected(flag: str | None, cp: configparser.ConfigParser):
 
 def activate_selected_connection(flag: str | None) -> None:
     """Check the selected cluster's fsid, then point every Ceph tool at it."""
-    os.environ.pop("OTTO_CLUSTER", None)  # never inherited from a parent otto
     _ACTIVE.clear()
     if not flag and not os.environ.get("OTTO_CONNECT") and not config_path().exists():
         return
@@ -230,7 +238,6 @@ def activate_selected_connection(flag: str | None) -> None:
     )
     os.environ["CEPH_CONF"] = entry["conf"]  # for librados tools, which skip --conf
     os.environ["OTTO_CONNECT"] = name  # an otto started from here keeps this cluster
-    os.environ["OTTO_CLUSTER"] = name
     _ACTIVE.update(
         name=name, fsid=live or entry["fsid"], ceph_args=os.environ["CEPH_ARGS"]
     )
@@ -313,20 +320,28 @@ def cmd_add(args) -> None:
 def cmd_ls(args) -> None:
     cp = load()
     rows = [["CURRENT", "NAME", "SHARED NAME", "USER", "FSID"]]
+    broken = []
     for name, e in sorted(clusters(cp).items()):
         current = "*" if name == _current(cp) else ""
-        rows.append([current, name, e.get("name") or "-", e["user"], e["fsid"]])
+        problem = _problem(name, e)
+        if problem:
+            broken.append(f"'{name}' {problem}: fix it, or: otto config delete {name}")
+        fsid = "BROKEN" if problem else e["fsid"]
+        user = e.get("user") or "-"
+        rows.append([current, name, e.get("name") or "-", user, fsid])
     if len(rows) == 1:
         print("no clusters added (see: otto config add --help)")
         return
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for r in rows:
         print("  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip())
+    for line in broken:
+        print(f"warning: {line}", file=sys.stderr)
 
 
 def cmd_delete(args) -> None:
     cp = load()
-    _get(cp, args.name)
+    _exists(cp, args.name)  # a broken entry can still be deleted
     cp.remove_section(_section(args.name))
     if _current(cp) == args.name:
         cp.remove_option("otto", "current")  # choose again with otto use
@@ -369,33 +384,28 @@ def cmd_use(args) -> None:
 # ---- otto ceph ... / otto exec ... ----
 
 
-def normalize_passthrough_argv(argv: list[str]) -> list[str]:
-    """Make `otto ceph -s` work: argparse REMAINDER rejects a leading '-' argument."""
-    i = 0
-    while i < len(argv):
-        tok = argv[i]
-        if tok in ("-C", "--connect"):
-            i += 2
-            continue
-        if tok.startswith(("--connect=", "-C")):
-            i += 1
-            continue
-        if tok.startswith("-") or tok not in ("ceph", "exec"):
-            return argv
-        rest = argv[i + 1 :]
-        # `otto exec --help` is a question for otto; `otto ceph --help` stays ceph's
-        if rest[:1] == ["--"] or (tok == "exec" and rest[:1] in (["-h"], ["--help"])):
-            return argv
-        if rest and (
-            rest[0] in ("-C", "--connect") or rest[0].startswith(("-C", "--connect="))
-        ):
-            _fail(f"put -C before the command: otto -C NAME {tok} ...")
-        return [*argv[: i + 1], "--", *rest]
-    return argv
+def parse_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
+    """Parse otto's command line. After `ceph` / `exec`, arguments otto does not
+    know (`otto ceph -s`) are passed on to the tool, in the order typed."""
+    args, unknown = parser.parse_known_args(argv)
+    tool = getattr(args, "passthrough", None)  # "ceph" or "exec"
+    if tool:
+        rest = args.rest
+        if not unknown and rest[:1] == ["--"]:  # otto ceph -- -s: drop only that --
+            rest = rest[1:]
+        args.rest = [*unknown, *rest]
+        first = args.rest[0] if args.rest else ""
+        if first == "--connect" or first.startswith(("-C", "--connect=")):
+            _fail(f"put -C before the command: otto -C NAME {tool} ...")
+    elif unknown:
+        parser.error(f"unrecognized arguments: {' '.join(unknown)}")
+    if args.connect and getattr(args, "no_cluster", False):
+        _fail("-C does not apply here: config and use work on otto's own config")
+    return args
 
 
 def _run(argv: list[str]) -> None:
-    if "OTTO_CLUSTER" not in os.environ:
+    if not _ACTIVE:
         _fail("no cluster selected: otto use NAME, or otto -C NAME ...")
     try:
         proc = subprocess.Popen(argv)
@@ -412,18 +422,14 @@ def _run(argv: list[str]) -> None:
     sys.exit(128 - rc if rc < 0 else rc)
 
 
-def _rest(args) -> list[str]:
-    return args.rest[1:] if args.rest[:1] == ["--"] else args.rest
-
-
 def _cmd_ceph(args) -> None:
-    _run(["ceph", *_rest(args)])
+    _run(["ceph", *args.rest])
 
 
 def _cmd_exec(args) -> None:
-    if not _rest(args):
+    if not args.rest:
         _fail("usage: otto [-C NAME] exec COMMAND [ARGS...]")
-    _run(_rest(args))
+    _run(args.rest)
 
 
 # ---- the command line ----
@@ -431,7 +437,8 @@ def _cmd_exec(args) -> None:
 
 def add_command_config(subparsers) -> None:
     p = subparsers.add_parser("config", help="Add and manage Ceph clusters")
-    p.set_defaults(skip_connection=True, func=lambda a: p.print_help())
+    # no_cluster: these never use a cluster, so -C would be silently ignored
+    p.set_defaults(skip_connection=True, no_cluster=True, func=lambda a: p.print_help())
     sub = p.add_subparsers(dest="config_command", metavar="")
 
     add = sub.add_parser("add", help="Add a cluster (reads its fsid and shared name)")
@@ -464,15 +471,18 @@ def add_command_config(subparsers) -> None:
 
     use = subparsers.add_parser("use", help="Use this cluster from now on")
     use.add_argument("name")
-    use.set_defaults(func=cmd_use, skip_connection=True)
+    use.set_defaults(func=cmd_use, skip_connection=True, no_cluster=True)
 
 
 def add_command_passthrough(subparsers) -> None:
-    c = subparsers.add_parser("ceph", help="Run ceph on the selected cluster")
+    # add_help=False: `otto ceph --help` is ceph's own help
+    c = subparsers.add_parser(
+        "ceph", help="Run ceph on the selected cluster", add_help=False
+    )
     c.add_argument("rest", nargs=argparse.REMAINDER)
-    c.set_defaults(func=_cmd_ceph)
+    c.set_defaults(func=_cmd_ceph, passthrough="ceph")
     e = subparsers.add_parser(
         "exec", help="Run any Ceph tool (rados, rbd, ...) on the selected cluster"
     )
     e.add_argument("rest", nargs=argparse.REMAINDER, metavar="COMMAND")
-    e.set_defaults(func=_cmd_exec)
+    e.set_defaults(func=_cmd_exec, passthrough="exec")

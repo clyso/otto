@@ -25,7 +25,7 @@ from clyso.ceph.otto.connections import (
     activate_selected_connection,
     add_command_config,
     add_command_passthrough,
-    normalize_passthrough_argv,
+    parse_args,
 )
 
 CONFIG_FILE = "otto.yaml"
@@ -698,7 +698,7 @@ def main():
                 exit(errno.EIO)
 
     # Parse the arguments and call the appropriate function
-    args = parser.parse_args(normalize_passthrough_argv(sys.argv[1:]))
+    args = parse_args(parser, sys.argv[1:])
     # Check the selected cluster only when this command talks to one:
     # skip_connection is True, or a function of the arguments (offline files).
     skip = getattr(args, "skip_connection", False)
