@@ -201,14 +201,18 @@ def check_report_known_bugs(result: AIResult, data: CephData) -> None:
         )
         result.force_fail = True
 
-    # Check for medium and low severity bugs (both trigger WARN)
+    # Check for medium and low severity bugs (both trigger WARN). The summary
+    # names the most severe class found: a medium or low severity bug must not
+    # replace the summary of a critical one.
+    lower = 0
     for severity_level in ["medium", "low"]:
         (last_updated, bugs) = known_bugs(report.version, severity_level)
         for bug in bugs:
             if passfail == "PASS":
                 passfail = "WARN"
-            severity_label = "Warning" if severity_level == "medium" else "Info"
-            summary = f"{severity_label}: Found {len(bugs)} {severity_level} severity issue(s) in running version {report.version}"
+                severity_label = "Warning" if severity_level == "medium" else "Info"
+                summary = f"{severity_label}: Found {len(bugs)} {severity_level} severity issue(s) in running version {report.version}"
+            lower += 1
             tracker_info = f" (Tracker: {bug['tracker']})" if bug.get("tracker") else ""
             detail.append(
                 f"{bug['name']} (severity: {bug['severity']}){tracker_info}: {bug['description']}"
@@ -216,6 +220,11 @@ def check_report_known_bugs(result: AIResult, data: CephData) -> None:
             recommend.append(
                 f"{bug['name']} (severity: {bug['severity']}): {bug['recommendation']}"
             )
+    if severe and lower:
+        summary = (
+            f"CRITICAL: Found {len(severe)} critical or high severity bug(s) "
+            f"and {lower} lower severity issue(s) in running version {report.version}"
+        )
 
     result.add_check_result(section, check, passfail, summary, detail, recommend)
 

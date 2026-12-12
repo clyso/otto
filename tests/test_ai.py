@@ -398,3 +398,64 @@ class TestKnownBugsDB(unittest.TestCase):
             )
             if entry["status"] != "Supported":
                 self.assertTrue(entry.get("detail") and entry.get("recommend"), name)
+
+
+class TestKnownBugsSummary(unittest.TestCase):
+    """The summary of the known-issues check names the most severe class."""
+
+    def setUp(self) -> None:
+        test_path = Path(__file__).parent
+        _report = test_path / "report.pacific.json"
+        self.report_json = json.loads(_report.read_text())
+
+    def _check(self, bugs_by_severity: dict) -> dict:
+        from unittest import mock
+
+        from clyso.ceph.ai import report as report_module
+        from clyso.ceph.ai.result import AIResult
+
+        def bug(name: str, severity: str) -> dict:
+            return {
+                "name": name,
+                "severity": severity,
+                "description": f"{name} description",
+                "recommendation": f"{name} recommendation",
+            }
+
+        def fake_known_bugs(version, severity="high"):
+            names = bugs_by_severity.get(severity, [])
+            return ("2026-01-01", [bug(n, severity) for n in names])
+
+        data = CephData()
+        data.ceph_report = CephReport.model_validate(self.report_json)
+        result = AIResult()
+        result.add_section("Version")
+        with mock.patch.object(report_module, "known_bugs", fake_known_bugs):
+            report_module.check_report_known_bugs(result, data)
+        out = json.loads(result.dump())
+        (check,) = out["sections"][0]["checks"]
+        return check
+
+    def test_critical_summary_survives_lower_severity_bugs(self) -> None:
+        check = self._check(
+            {"critical": ["c1", "c2"], "high": ["h1"], "medium": ["m1", "m2", "m3"]}
+        )
+        self.assertEqual(check["result"], "FAIL")
+        self.assertTrue(check["summary"].startswith("CRITICAL: Found 3 critical"))
+        self.assertIn("3 lower severity issue(s)", check["summary"])
+        self.assertNotIn("Found 3 medium", check["summary"])
+        self.assertEqual(len(check["detail"]), 6)
+
+    def test_medium_summary_survives_low_severity_bugs(self) -> None:
+        check = self._check({"medium": ["m1", "m2"], "low": ["l1"]})
+        self.assertEqual(check["result"], "WARN")
+        self.assertTrue(check["summary"].startswith("Warning: Found 2 medium"))
+
+    def test_only_critical(self) -> None:
+        check = self._check({"critical": ["c1"]})
+        self.assertEqual(check["result"], "FAIL")
+        self.assertTrue(
+            check["summary"].startswith(
+                "CRITICAL: Found 1 critical or high severity bug(s) in running version"
+            )
+        )
