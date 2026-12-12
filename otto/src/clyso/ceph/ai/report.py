@@ -171,6 +171,12 @@ def _handle_non_recommended_version(result, ver, rec_versions, rec_minor) -> Non
     result.add_check_result("Version", "Release", "WARN", summary, detail, recommend)
 
 
+def _ordinal(n: int) -> str:
+    if 10 <= n % 100 <= 20:
+        return f"{n}th"
+    return f"{n}{ {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
 @add_check
 def check_report_known_bugs(result: AIResult, data: CephData) -> None:
     if data.ceph_report is None:
@@ -955,11 +961,22 @@ def check_report_pool_crush_domain_buckets(result: AIResult, data: CephData) -> 
                 f"Pool {p.pool_name} with size {p.size} has "
                 f"only {items_num} {item_type} items.",
             )
-            recommend.append(
-                f"You need to have at least {p.size + 1} {item_type} items "
-                f"for pool {p.pool_name} to avoid degraded state in case of "
-                f"a {item_type} failure.",
-            )
+            if items_num < p.size:
+                recommend.append(
+                    f"Pool {p.pool_name} needs at least {p.size} {item_type} "
+                    f"items to place all of its {p.size} replicas or shards.",
+                )
+            else:
+                # exactly `size` failure domains (e.g. the three zones of a
+                # cloud region) is a sound layout that cannot heal itself
+                recommend.append(
+                    f"Pool {p.pool_name} has exactly as many {item_type} "
+                    f"items as replicas or shards ({p.size}): after a "
+                    f"{item_type} failure it stays degraded until that "
+                    f"{item_type} is back. Where the topology allows a "
+                    f"{_ordinal(p.size + 1)} {item_type}, it lets the pool "
+                    "recover on its own.",
+                )
 
     if passfail == "PASS":
         summary = "Enough crush failure domain buckets for all pools"
