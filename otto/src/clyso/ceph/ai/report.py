@@ -967,9 +967,22 @@ def check_report_pool_crush_domain_buckets(result: AIResult, data: CephData) -> 
                     f"Pool {p.pool_name} needs at least {p.size} {item_type} "
                     f"items to place all of its {p.size} replicas or shards.",
                 )
+            elif p.min_size and p.size - 1 < p.min_size:
+                # exactly `size` failure domains, but the shards left after
+                # losing one are fewer than min_size: the PGs go inactive
+                passfail = "FAIL"
+                recommend.append(
+                    f"Pool {p.pool_name} has exactly as many {item_type} "
+                    f"items as replicas or shards ({p.size}) and min_size "
+                    f"{p.min_size}: after a {item_type} failure only "
+                    f"{p.size - 1} remain, fewer than min_size, so its "
+                    "placement groups stop serving I/O until that "
+                    f"{item_type} is back.",
+                )
             else:
                 # exactly `size` failure domains (e.g. the three zones of a
-                # cloud region) is a sound layout that cannot heal itself
+                # cloud region) with min_size met after losing one: a sound
+                # layout that cannot heal itself
                 recommend.append(
                     f"Pool {p.pool_name} has exactly as many {item_type} "
                     f"items as replicas or shards ({p.size}): after a "

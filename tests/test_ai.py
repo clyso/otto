@@ -361,6 +361,44 @@ class TestClysoCephAI(unittest.TestCase):
             )
 
 
+class TestPoolCrushDomainBuckets(unittest.TestCase):
+    """The pools of report.pacific.json are size 3 / min_size 2 over 3 hosts."""
+
+    def check(self, **pool_changes) -> dict:
+        report = json.loads((Path(__file__).parent / "report.pacific.json").read_text())
+        for pool in report["osdmap"]["pools"]:
+            pool.update(pool_changes)
+        data = CephData()
+        data.ceph_report = CephReport.model_validate(report)
+        out = json.loads(ai_module.generate_result(ceph_data=data).dump())
+        return next(
+            c
+            for s in out["sections"]
+            for c in s["checks"]
+            if c["id"] == "Pool CRUSH Failure Domain Buckets"
+        )
+
+    def test_exactly_size_items_with_min_size_met(self) -> None:
+        check = self.check()
+        self.assertEqual(check["result"], "WARN")
+        self.assertIn("stays degraded until that host is back", check["recommend"][0])
+
+    def test_exactly_size_items_below_min_size_stop_io(self) -> None:
+        # size 3 / min_size 3 over 3 hosts: 2 copies left after a host failure
+        check = self.check(min_size=3)
+        self.assertEqual(check["result"], "FAIL")
+        rec = check["recommend"][0]
+        self.assertIn("min_size 3", rec)
+        self.assertIn("only 2 remain", rec)
+        self.assertIn("stop serving I/O until that host is back", rec)
+        self.assertNotIn("stays degraded", rec)
+
+    def test_fewer_items_than_size(self) -> None:
+        check = self.check(size=4, min_size=2)
+        self.assertEqual(check["result"], "FAIL")
+        self.assertIn("needs at least 4 host items", check["recommend"][0])
+
+
 if __name__ == "__main__":
     unittest.main()
 
