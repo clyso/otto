@@ -198,10 +198,10 @@
             "Pool cephfs.cephfs.data with size 3 has only 3 host items."
           ],
           "recommend": [
-            "You need to have at least 4 host items for pool test to avoid degraded state in case of a host failure.",
-            "You need to have at least 4 host items for pool device_health_metrics to avoid degraded state in case of a host failure.",
-            "You need to have at least 4 host items for pool cephfs.cephfs.meta to avoid degraded state in case of a host failure.",
-            "You need to have at least 4 host items for pool cephfs.cephfs.data to avoid degraded state in case of a host failure."
+            "Pool test has exactly as many host items as replicas or shards (3): after a host failure it stays degraded until that host is back. Where the topology allows a 4th host, it lets the pool recover on its own.",
+            "Pool device_health_metrics has exactly as many host items as replicas or shards (3): after a host failure it stays degraded until that host is back. Where the topology allows a 4th host, it lets the pool recover on its own.",
+            "Pool cephfs.cephfs.meta has exactly as many host items as replicas or shards (3): after a host failure it stays degraded until that host is back. Where the topology allows a 4th host, it lets the pool recover on its own.",
+            "Pool cephfs.cephfs.data has exactly as many host items as replicas or shards (3): after a host failure it stays degraded until that host is back. Where the topology allows a 4th host, it lets the pool recover on its own."
           ]
         },
         {
