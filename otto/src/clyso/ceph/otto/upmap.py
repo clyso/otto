@@ -6,6 +6,8 @@ import sys
 import subprocess
 import argparse
 
+from clyso.ceph.otto.connections import script_target_lines
+
 
 def add_command_upmap_remapped(subparsers) -> None:
     """Add the upmap command to the cluster subparser."""
@@ -57,6 +59,12 @@ def upmap_remapped(args: argparse.Namespace) -> None:
 
     if args.ignore_backfilling:
         cmd.append("--ignore-backfilling")
+
+    # The script runs later in another shell (`| sh -x`) that never sees otto's
+    # -C target: these lines carry it there and check the fsid again at run time.
+    for line in script_target_lines():
+        print(line)
+    sys.stdout.flush()
 
     process = None
     try:
