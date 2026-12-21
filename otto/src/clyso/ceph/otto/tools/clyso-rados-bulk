@@ -5,6 +5,7 @@ import errno
 import os
 import rados
 import signal
+import shlex
 import sys
 import time
 
@@ -326,6 +327,25 @@ class Worker(Thread):
         self.ioctx.aio_stat(oid, stat_cb)
 
 
+def ceph_name():
+    """The user in CEPH_ARGS (--name/-n NAME, or --id/--user/-i ID), else None.
+
+    librados fixes the user when Rados() is created: conf_parse_env() is too late.
+    """
+    args = shlex.split(os.environ.get('CEPH_ARGS', ''))
+    for i, a in enumerate(args):
+        opt, eq, val = a.partition('=')
+        if not eq:
+            if i + 1 >= len(args):
+                break
+            val = args[i + 1]
+        if opt in ('--name', '-n'):
+            return val
+        if opt in ('--id', '--user', '-i'):
+            return 'client.' + val
+    return None
+
+
 def main():
     if len(sys.argv) > 1:
         if sys.argv[1] == 'description':
@@ -372,7 +392,9 @@ def main():
         f'Running {command} on pool {args.pool} with {args.workers} workers'
     )
 
-    with rados.Rados(conffile="") as cluster:
+    cluster = rados.Rados(conffile="", name=ceph_name())
+    cluster.conf_parse_env()  # CEPH_ARGS: otto -C sets the keyring and user there
+    with cluster:
         ioctx =cluster.open_ioctx(args.pool)
         if args.namespace:
             ioctx.set_namespace(args.namespace)

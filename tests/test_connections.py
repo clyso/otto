@@ -172,11 +172,20 @@ class TestCheckFsid(OttoTestCase):
         self.assertEqual(os.environ["OTTO_CONNECT"], "prod")  # an otto started later
         self.assertNotIn("AQDdummysecret", err)
 
-    def test_an_unreachable_cluster_warns_and_runs(self):
-        self.ceph.fsid = None  # e.g. monitors in trouble: checkup must still run
-        _, err = self.run_cmd(lambda _: c.activate_selected_connection("prod"))
-        self.assertIn("could not check the fsid of 'prod'", err)
-        self.assertEqual(c._ACTIVE["name"], "prod")
+    def test_an_unreachable_cluster_refuses_every_command(self):
+        # the conf may reach another cluster that is only slow: nothing runs,
+        # not even a command that only reads
+        self.ceph.fsid = None
+        with (
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+            self.assertRaises(SystemExit) as cm,
+        ):
+            c.activate_selected_connection("prod")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("could not check the fsid of 'prod'", err.getvalue())
+        self.assertIn("refusing to run", err.getvalue())
+        self.assertNotIn("CEPH_ARGS", os.environ)
+        self.assertFalse(c._ACTIVE)
 
 
 class TestConfigFile(OttoTestCase):
@@ -275,11 +284,25 @@ class TestSelection(OttoTestCase):
         self.assertIn("on cluster 'lab' (set with otto use)", self.activate()[1])
         self.assertNotIn("set with otto use", self.activate("prod")[1])
 
+    def test_use_warns_when_otto_connect_still_wins_here(self):
+        os.environ["OTTO_CONNECT"] = "prod"
+        _, err = self.run_cmd(c.cmd_use, name="lab")
+        self.assertIn("OTTO_CONNECT=prod still applies in this terminal", err)
+        self.assertEqual(c._current(c.load()), "lab")  # saved for other terminals
+        for env in ("lab", None):  # it already points there, or it is not set
+            if env:
+                os.environ["OTTO_CONNECT"] = env
+            else:
+                os.environ.pop("OTTO_CONNECT")
+            with self.subTest(env=env):
+                self.assertNotIn("OTTO_CONNECT", self.run_cmd(c.cmd_use, name="lab")[1])
+
     def test_use_checks_the_fsid_first(self):
-        self.ceph.fsid = OTHER
-        with self.assertRaises(SystemExit):
-            self.run_cmd(c.cmd_use, name="lab")
-        self.assertIsNone(c._current(c.load()))
+        for fsid in (OTHER, None):  # another cluster, or no answer
+            self.ceph.fsid = fsid
+            with self.subTest(fsid=fsid), self.assertRaises(SystemExit):
+                self.run_cmd(c.cmd_use, name="lab")
+            self.assertIsNone(c._current(c.load()))
 
     def test_ls_delete_and_rename(self):
         self.run_cmd(c.cmd_use, name="lab")
@@ -329,6 +352,8 @@ class TestPassthrough(OttoTestCase):
             ),  # ceph's own option
             (("--connect=a", "exec", "rbd", "ls", "-p", "x"), ["rbd", "ls", "-p", "x"]),
             (("exec", "--", "rados", "-p", "x", "ls"), ["rados", "-p", "x", "ls"]),
+            (("--conn", "a", "ceph", "-s"), ["ceph", "-s"]),  # an abbreviation
+            (("-C", "ceph", "ceph", "-s"), ["ceph", "-s"]),  # a cluster called ceph
         ):
             with self.subTest(argv):
                 self.assertEqual(self.main(*argv)[0], runs)
@@ -341,6 +366,8 @@ class TestPassthrough(OttoTestCase):
             ("-C", "a", "config", "ls"),  # config and use never use a cluster
             ("-C", "a", "use", "lab"),
             ("checkup", "-s"),  # unknown options are still errors elsewhere
+            ("--bogus", "ceph", "-s"),  # never passed on: ceph --bogus -s
+            ("-C", "a", "--bogus", "exec", "rados"),  # nor run as the command
         ):
             with self.subTest(argv), self.assertRaises(SystemExit) as cm:
                 self.main(*argv)
@@ -394,27 +421,140 @@ class TestPassthrough(OttoTestCase):
             )
             self.assertEqual("ran: --conf" in r.stdout, ok, live)
 
+    def rados_calls(
+        self, tool: str, *argv: str, ceph_conf: str = "", ceph_args: str = ""
+    ) -> str:
+        """Run a toolkit script with a fake rados module; return its calls."""
+        # the conffile and user given to Rados(), then conf_parse_env and connect
+        (self.dir / "rados.py").write_text(
+            "import os\n"
+            "class Rados:\n"
+            "    def __init__(self, conffile, name=None):\n"
+            "        self.calls = [conffile, f'name={name}']\n"
+            "    def conf_parse_env(self):\n"
+            "        self.calls.append('conf_parse_env')\n"
+            "    def connect(self):\n"
+            "        self.calls.append('connect')\n"
+            "        open(os.environ['LOG'], 'w').write(' '.join(self.calls))\n"
+            "        os._exit(9)\n"
+            "    __enter__ = connect\n"
+            "    def __exit__(self, *exc):\n"
+            "        pass\n"
+        )
+        log = self.dir / "log"
+        log.unlink(missing_ok=True)
+        env = {**os.environ, "PYTHONPATH": str(self.dir), "LOG": str(log)}
+        env["CEPH_CONF"] = ceph_conf
+        env["CEPH_ARGS"] = ceph_args
+        subprocess.run(  # noqa: S603
+            [sys.executable, str(Path(c.__file__).parent / "tools" / tool), *argv],
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        return log.read_text()
+
     def test_the_upmap_tool_reads_the_selected_cluster(self):
         # the tool's rados connection must open the conf otto selected (CEPH_CONF),
-        # and /etc/ceph/ceph.conf only when no cluster was selected
-        tool = Path(c.__file__).parent / "tools" / "cern" / "upmap-remapped.py"
-        (self.dir / "rados.py").write_text(
-            "import os\nclass Rados:\n    def __init__(self, conffile):\n"
-            "        open(os.environ['LOG'], 'w').write(conffile)\n"
-            "        os._exit(9)\n"
-        )
+        # and /etc/ceph/ceph.conf only when no cluster was selected; and read
+        # CEPH_ARGS (keyring and user) before it connects
+        tool = "cern/upmap-remapped.py"
         for ceph_conf, used in (("/c/prod.conf", "/c/prod.conf"), ("", None)):
-            log = self.dir / "log"
-            env = {**os.environ, "PYTHONPATH": str(self.dir), "LOG": str(log)}
-            env["CEPH_CONF"] = ceph_conf
-            subprocess.run(  # noqa: S603
-                [sys.executable, str(tool)],
-                env=env,
-                capture_output=True,
-                check=False,
-                timeout=30,
-            )
-            self.assertEqual(log.read_text(), used or "/etc/ceph/ceph.conf")
+            with self.subTest(ceph_conf=ceph_conf):
+                self.assertEqual(
+                    self.rados_calls(tool, ceph_conf=ceph_conf),
+                    f"{used or '/etc/ceph/ceph.conf'} name=None conf_parse_env connect",
+                )
+
+    # librados fixes the user when Rados() is created, so conf_parse_env() cannot
+    # set it: each tool must pass the user from CEPH_ARGS as Rados(name=...)
+    USERS = (
+        ("--conf /c/p.conf --keyring /c/ro.keyring --name client.ro", "client.ro"),
+        ("--name=client.ro", "client.ro"),
+        ("-n client.ro", "client.ro"),
+        ("--id ro", "client.ro"),
+        ("--id=ro", "client.ro"),
+        ("--user ro", "client.ro"),
+        ("-i ro", "client.ro"),
+        ("--keyring /c/admin.keyring", "None"),  # no user: librados' default
+        ("", "None"),
+    )
+
+    def test_the_librados_tools_connect_as_the_saved_user(self):
+        for tool, argv in (
+            ("cern/upmap-remapped.py", ()),
+            ("clyso-rados-bulk", ("stat", "obj", "-p", "data")),
+        ):
+            for ceph_args, name in self.USERS:
+                with self.subTest(tool=tool, ceph_args=ceph_args):
+                    calls = self.rados_calls(tool, *argv, ceph_args=ceph_args)
+                    self.assertIn(f" name={name} conf_parse_env connect", calls)
+
+    def test_rgw_find_missing_reads_the_user_the_same_way(self):
+        # it reaches Rados() only after radosgw-admin: check its ceph_name() alone
+        tool = Path(c.__file__).parent / "tools" / "clyso-rgw-find-missing"
+        for ceph_args, name in self.USERS:
+            with self.subTest(ceph_args=ceph_args):
+                r = subprocess.run(  # noqa: S603
+                    [
+                        sys.executable,
+                        "-c",
+                        "import importlib.machinery as m, importlib.util as u, sys\n"
+                        "sys.modules['rados'] = type(sys)('rados')\n"
+                        f"loader = m.SourceFileLoader('t', {str(tool)!r})\n"
+                        "mod = u.module_from_spec(u.spec_from_loader('t', loader))\n"
+                        "loader.exec_module(mod)\n"
+                        "print(mod.ceph_name())\n",
+                    ],
+                    env={**os.environ, "CEPH_ARGS": ceph_args},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=30,
+                )
+                self.assertEqual(r.stdout.strip(), name)
+
+
+def _gnu_getopt() -> bool:
+    """Tell whether util-linux getopt, which the diagnostics script needs, is here."""
+    try:  # macOS has BSD getopt
+        return subprocess.run(["getopt", "-T"], check=False).returncode == 4  # noqa: S607
+    except FileNotFoundError:
+        return False
+
+
+@unittest.skipUnless(_gnu_getopt(), "needs GNU getopt")
+class TestDiagnosticsConf(unittest.TestCase):
+    """With otto -C, the diagnostics script's own -c is refused."""
+
+    # it would mix two clusters in one bundle: ceph follows CEPH_ARGS,
+    # radosgw-admin follows -c
+
+    TOOL = Path(c.__file__).parent / "tools" / "clyso-ceph-diagnostics-collect"
+
+    def run_tool(self, *argv, **env):
+        return subprocess.run(  # noqa: S603
+            [str(self.TOOL), *argv],
+            env={**os.environ, "CEPH": "false", "RADOSGW_ADMIN": "false", **env},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+
+    def test_c_is_refused_with_a_selected_cluster(self):
+        selected = {"OTTO_CONNECT": "prod", "CEPH_ARGS": "--conf /c/prod.conf"}
+        for argv in (
+            ("-c", "/other.conf"),
+            ("--ceph-config-file=/other.conf",),
+            ("--ceph-c", "/other.conf"),  # an abbreviation
+            ("-uc", "/other.conf"),  # with another short option
+        ):
+            with self.subTest(argv):
+                r = self.run_tool(*argv, **selected)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("cannot be used with otto -C", r.stderr)
 
 
 class TestSkipConnection(unittest.TestCase):

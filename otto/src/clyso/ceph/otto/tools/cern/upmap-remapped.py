@@ -38,12 +38,30 @@
 # Hacked by: Dan van der Ster <daniel.vanderster@cern.ch>
 
 
-import json, os, subprocess, sys
+import json, os, shlex, subprocess, sys
+
+def ceph_name():
+  # The user in CEPH_ARGS (--name/-n NAME, or --id/--user/-i ID), else None.
+  # librados fixes the user when Rados() is created: conf_parse_env() is too late.
+  args = shlex.split(os.environ.get('CEPH_ARGS', ''))
+  for i, a in enumerate(args):
+    opt, eq, val = a.partition('=')
+    if not eq:
+      if i + 1 >= len(args):
+        break
+      val = args[i + 1]
+    if opt in ('--name', '-n'):
+      return val
+    if opt in ('--id', '--user', '-i'):
+      return 'client.' + val
+  return None
 
 try:
   import rados
-  # otto -C sets CEPH_CONF (and CEPH_ARGS for the keyring and user)
-  cluster = rados.Rados(conffile=os.environ.get('CEPH_CONF') or '/etc/ceph/ceph.conf')
+  # otto -C sets CEPH_CONF, and CEPH_ARGS for the keyring and user
+  cluster = rados.Rados(conffile=os.environ.get('CEPH_CONF') or '/etc/ceph/ceph.conf',
+                        name=ceph_name())
+  cluster.conf_parse_env()  # CEPH_ARGS
   cluster.connect()
 except:
   use_shell = True

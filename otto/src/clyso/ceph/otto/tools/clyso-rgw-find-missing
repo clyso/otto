@@ -26,6 +26,7 @@ import pickle
 import rados
 import re
 import signal
+import shlex
 import sys
 import subprocess
 
@@ -569,6 +570,25 @@ class Worker(Thread):
             )
 
 
+def ceph_name():
+    """The user in CEPH_ARGS (--name/-n NAME, or --id/--user/-i ID), else None.
+
+    librados fixes the user when Rados() is created: conf_parse_env() is too late.
+    """
+    args = shlex.split(os.environ.get('CEPH_ARGS', ''))
+    for i, a in enumerate(args):
+        opt, eq, val = a.partition('=')
+        if not eq:
+            if i + 1 >= len(args):
+                break
+            val = args[i + 1]
+        if opt in ('--name', '-n'):
+            return val
+        if opt in ('--id', '--user', '-i'):
+            return 'client.' + val
+    return None
+
+
 def main():
     args = parser.parse_args()
     pools = args.data_pool
@@ -601,7 +621,9 @@ def main():
                                   status_output,
                                   corrupted_objects,
                                   args.max_concurrent_ios)
-        with rados.Rados(conffile="") as cluster:
+        cluster = rados.Rados(conffile="", name=ceph_name())
+        cluster.conf_parse_env()  # CEPH_ARGS: otto -C sets the keyring and user there
+        with cluster:
             ioctxs = []
             for pool in pools:
                 ioctxs.append(cluster.open_ioctx(pool))

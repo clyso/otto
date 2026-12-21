@@ -187,17 +187,17 @@ def store_name(entry, name: str) -> None:
         _fail(f"could not store the name in the cluster: {_why(r)}")
 
 
-def check_fsid(name: str, entry) -> str | None:
-    """Refuse when the saved conf now reaches a different cluster. A cluster that
-    cannot be reached is only warned about: the command itself will say why, and
-    `otto checkup` must still run when the monitors are struggling."""
+def check_fsid(name: str, entry) -> str:
+    """The cluster's fsid, once confirmed to be the saved one; otherwise refuse.
+    A fsid that cannot be read is refused too, for every command: the conf may
+    reach another cluster that is only slow."""
     live, why = live_fsid(entry)
     if live is None:
-        print(
-            f"warning: could not check the fsid of '{name}' ({why}); running anyway",
-            file=sys.stderr,
+        _fail(
+            f"could not check the fsid of '{name}' ({why}); refusing to run: the "
+            "conf may reach another cluster. Try again when the cluster answers",
+            2,
         )
-        return None
     if live != entry["fsid"]:
         _fail(
             f"'{name}' was added with fsid {entry['fsid']}, but {entry['conf']} now "
@@ -238,9 +238,7 @@ def activate_selected_connection(flag: str | None) -> None:
     )
     os.environ["CEPH_CONF"] = entry["conf"]  # for librados tools, which skip --conf
     os.environ["OTTO_CONNECT"] = name  # an otto started from here keeps this cluster
-    _ACTIVE.update(
-        name=name, fsid=live or entry["fsid"], ceph_args=os.environ["CEPH_ARGS"]
-    )
+    _ACTIVE.update(name=name, fsid=live, ceph_args=os.environ["CEPH_ARGS"])
 
 
 def script_target_lines() -> list[str]:
@@ -357,8 +355,7 @@ def cmd_rename(args) -> None:
         _fail(f"'{args.new}' is already added")
     done = ""
     if args.store_name:  # the cluster's shared name too, for everyone
-        if check_fsid(args.old, entry) is None:  # only on the cluster it really is
-            _fail(f"cannot reach '{args.old}' to rename it; nothing was changed")
+        check_fsid(args.old, entry)  # only on the cluster it really is
         store_name(entry, args.new)
         entry["name"] = args.new
         done = f"the cluster is now called '{args.new}' for everyone"
@@ -379,9 +376,37 @@ def cmd_use(args) -> None:
     save(cp)
     print(f"now using '{args.name}' in every terminal")
     print(f"for this terminal only, instead: export OTTO_CONNECT={args.name}")
+    env = os.environ.get("OTTO_CONNECT")
+    if env and env != args.name:  # it wins over otto use, so this one stays there
+        print(
+            f"warning: OTTO_CONNECT={env} still applies in this terminal; "
+            f"to use '{args.name}' here too: unset OTTO_CONNECT",
+            file=sys.stderr,
+        )
 
 
 # ---- otto ceph ... / otto exec ... ----
+
+
+_OTTO_OPTIONS = ("--connect", "--help", "--version")  # those before the command
+
+
+def _unknown_before_command(argv: list[str]) -> list[str]:
+    """Options before the command that otto does not know: `otto --bogus ceph`
+    must not run `ceph --bogus`. -C, --connect (or an abbreviation such as
+    --conn) and its value, -h and --version are otto's own."""
+    unknown, i = [], 0
+    while i < len(argv) and argv[i].startswith("-") and argv[i] != "--":
+        arg = argv[i]
+        name = arg.split("=", 1)[0]
+        known = [o for o in _OTTO_OPTIONS if len(name) > 2 and o.startswith(name)]
+        if arg == "-C" or (known == ["--connect"] and "=" not in arg):
+            i += 2  # the value is the next word, even if it looks like a command
+            continue
+        if not (arg.startswith("-C") or arg == "-h" or known):
+            unknown.append(arg)
+        i += 1
+    return unknown
 
 
 def parse_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
@@ -389,6 +414,9 @@ def parse_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Nam
     know (`otto ceph -s`) are passed on to the tool, in the order typed."""
     args, unknown = parser.parse_known_args(argv)
     tool = getattr(args, "passthrough", None)  # "ceph" or "exec"
+    before = _unknown_before_command(argv)
+    if tool and before:
+        parser.error(f"unrecognized arguments: {' '.join(before)}")
     if tool:
         rest = args.rest
         if not unknown and rest[:1] == ["--"]:  # otto ceph -- -s: drop only that --
