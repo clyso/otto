@@ -421,16 +421,25 @@ class TestPassthrough(OttoTestCase):
             )
             self.assertEqual("ran: --conf" in r.stdout, ok, live)
 
-    def rados_calls(
+    # Each librados tool, and arguments that take it straight to Rados(): with a
+    # pool and a bucket given, clyso-rgw-find-missing never runs radosgw-admin
+    LIBRADOS_TOOLS = (
+        ("cern/upmap-remapped.py", ()),
+        ("clyso-rados-bulk", ("stat", "obj", "-p", "data")),
+        ("clyso-rgw-find-missing", ("data", "-b", "bkt")),
+    )
+
+    def run_librados_tool(
         self, tool: str, *argv: str, ceph_conf: str = "", ceph_args: str = ""
-    ) -> str:
-        """Run a toolkit script with a fake rados module; return its calls."""
-        # the conffile and user given to Rados(), then conf_parse_env and connect
+    ) -> tuple[str, subprocess.CompletedProcess]:
+        """Run a toolkit script with a fake rados module: (rados calls, process)."""
+        # the calls: the conffile and user given to Rados(), then conf_parse_env
+        # and connect; empty when it never connected
         (self.dir / "rados.py").write_text(
             "import os\n"
             "class Rados:\n"
             "    def __init__(self, conffile, name=None):\n"
-            "        self.calls = [conffile, f'name={name}']\n"
+            "        self.calls = [f'conffile={conffile!r}', f'name={name}']\n"
             "    def conf_parse_env(self):\n"
             "        self.calls.append('conf_parse_env')\n"
             "    def connect(self):\n"
@@ -444,31 +453,40 @@ class TestPassthrough(OttoTestCase):
         log = self.dir / "log"
         log.unlink(missing_ok=True)
         env = {**os.environ, "PYTHONPATH": str(self.dir), "LOG": str(log)}
-        env["CEPH_CONF"] = ceph_conf
-        env["CEPH_ARGS"] = ceph_args
-        subprocess.run(  # noqa: S603
+        for var, value in (("CEPH_CONF", ceph_conf), ("CEPH_ARGS", ceph_args)):
+            if value:
+                env[var] = value
+            else:  # no cluster selected: otto sets neither
+                env.pop(var, None)
+        r = subprocess.run(  # noqa: S603
             [sys.executable, str(Path(c.__file__).parent / "tools" / tool), *argv],
             env=env,
             capture_output=True,
+            text=True,
             check=False,
             timeout=30,
         )
-        return log.read_text()
+        return (log.read_text() if log.exists() else ""), r
 
-    def test_the_upmap_tool_reads_the_selected_cluster(self):
-        # the tool's rados connection must open the conf otto selected (CEPH_CONF),
-        # and /etc/ceph/ceph.conf only when no cluster was selected; and read
-        # CEPH_ARGS (keyring and user) before it connects
-        tool = "cern/upmap-remapped.py"
-        for ceph_conf, used in (("/c/prod.conf", "/c/prod.conf"), ("", None)):
-            with self.subTest(ceph_conf=ceph_conf):
-                self.assertEqual(
-                    self.rados_calls(tool, ceph_conf=ceph_conf),
-                    f"{used or '/etc/ceph/ceph.conf'} name=None conf_parse_env connect",
-                )
+    def rados_calls(self, tool: str, *argv: str, **env: str) -> str:
+        return self.run_librados_tool(tool, *argv, **env)[0]
+
+    def test_the_librados_tools_open_the_conf_otto_selected(self):
+        # the conf otto -C checked (CEPH_CONF), never a path of the tool's own;
+        # with no cluster selected, '' lets librados look for ceph.conf the way
+        # ceph does. Then CEPH_ARGS (keyring and user) is read before connecting
+        for tool, argv in self.LIBRADOS_TOOLS:
+            for ceph_conf in ("/c/prod.conf", ""):
+                with self.subTest(tool=tool, ceph_conf=ceph_conf):
+                    self.assertEqual(
+                        self.rados_calls(tool, *argv, ceph_conf=ceph_conf),
+                        f"conffile={ceph_conf!r} name=None conf_parse_env connect",
+                    )
 
     # librados fixes the user when Rados() is created, so conf_parse_env() cannot
-    # set it: each tool must pass the user from CEPH_ARGS as Rados(name=...)
+    # set it: each tool must pass the user from CEPH_ARGS as Rados(name=...), the
+    # one `ceph` would use: CEPH_ARGS split on whitespace (no shell quoting), the
+    # last --name, else the last --id
     USERS = (
         ("--conf /c/p.conf --keyring /c/ro.keyring --name client.ro", "client.ro"),
         ("--name=client.ro", "client.ro"),
@@ -479,41 +497,30 @@ class TestPassthrough(OttoTestCase):
         ("-i ro", "client.ro"),
         ("--keyring /c/admin.keyring", "None"),  # no user: librados' default
         ("", "None"),
+        ("--keyring /c/o'neil.keyring --name client.ro", "client.ro"),  # a quote
+        ('--keyring /c/"ro".keyring --id ro', "client.ro"),
+        ("--name client.admin --name client.ro", "client.ro"),  # the last one
+        ("--id admin --id ro", "client.ro"),
+        ("--id admin --name client.ro", "client.ro"),  # --name over --id
+        ("--name client.ro --id admin", "client.ro"),
+        ("--name", "None"),  # no value
     )
 
     def test_the_librados_tools_connect_as_the_saved_user(self):
-        for tool, argv in (
-            ("cern/upmap-remapped.py", ()),
-            ("clyso-rados-bulk", ("stat", "obj", "-p", "data")),
-        ):
+        for tool, argv in self.LIBRADOS_TOOLS:
             for ceph_args, name in self.USERS:
                 with self.subTest(tool=tool, ceph_args=ceph_args):
                     calls = self.rados_calls(tool, *argv, ceph_args=ceph_args)
                     self.assertIn(f" name={name} conf_parse_env connect", calls)
 
-    def test_rgw_find_missing_reads_the_user_the_same_way(self):
-        # it reaches Rados() only after radosgw-admin: check its ceph_name() alone
-        tool = Path(c.__file__).parent / "tools" / "clyso-rgw-find-missing"
-        for ceph_args, name in self.USERS:
-            with self.subTest(ceph_args=ceph_args):
-                r = subprocess.run(  # noqa: S603
-                    [
-                        sys.executable,
-                        "-c",
-                        "import importlib.machinery as m, importlib.util as u, sys\n"
-                        "sys.modules['rados'] = type(sys)('rados')\n"
-                        f"loader = m.SourceFileLoader('t', {str(tool)!r})\n"
-                        "mod = u.module_from_spec(u.spec_from_loader('t', loader))\n"
-                        "loader.exec_module(mod)\n"
-                        "print(mod.ceph_name())\n",
-                    ],
-                    env={**os.environ, "CEPH_ARGS": ceph_args},
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    timeout=30,
-                )
-                self.assertEqual(r.stdout.strip(), name)
+    def test_upmap_help_never_connects(self):
+        # printing help must never connect to a cluster, or change anything
+        for flag in ("-h", "--help"):
+            with self.subTest(flag):
+                calls, r = self.run_librados_tool("cern/upmap-remapped.py", flag)
+                self.assertEqual(calls, "")
+                self.assertEqual(r.returncode, 0)
+                self.assertIn("usage:", r.stdout)
 
 
 def _gnu_getopt() -> bool:
@@ -555,6 +562,29 @@ class TestDiagnosticsConf(unittest.TestCase):
                 r = self.run_tool(*argv, **selected)
                 self.assertNotEqual(r.returncode, 0)
                 self.assertIn("cannot be used with otto -C", r.stderr)
+
+    def test_an_inherited_conf_is_refused_with_a_selected_cluster(self):
+        # CEPH_CONFIG_FILE from the shell would reach radosgw-admin and the
+        # bundle's ceph.conf just like -c; CEPH_CONF (otto's conf) is fine
+        selected = {
+            "OTTO_CONNECT": "prod",
+            "CEPH_ARGS": "--conf /c/prod.conf",
+            "CEPH_CONF": "/c/prod.conf",
+        }
+        r = self.run_tool(**selected, CEPH_CONFIG_FILE="/other.conf")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(
+            "CEPH_CONFIG_FILE=/other.conf cannot be used with otto -C", r.stderr
+        )
+        # -t 0 stops it right after the check, before it runs anything
+        for inherited in ("/c/prod.conf", None):
+            env = {**selected}
+            if inherited:
+                env["CEPH_CONFIG_FILE"] = inherited
+            with self.subTest(inherited=inherited):
+                r = self.run_tool("-t", "0", **env)
+                self.assertNotIn("cannot be used with otto -C", r.stderr)
+                self.assertIn("Invalid ceph timeout", r.stdout + r.stderr)
 
 
 class TestSkipConnection(unittest.TestCase):
@@ -601,6 +631,7 @@ class TestSkipConnection(unittest.TestCase):
             ("osd", "perf"),
             ("pg", "distribution", "--pg_dump_json", "p.json"),
             ("toolkit", "clyso-ceph-diagnostics-collect"),
+            ("toolkit", "clyso-rados-bulk", "-h"),  # a tool's help too
             ("ceph", "-s"),
         ):
             with self.subTest(argv):

@@ -629,6 +629,15 @@ while true; do
     esac
 done
 
+# otto -C: a CEPH_CONFIG_FILE from the shell would mix two clusters in one
+# bundle, just like -c (ceph follows CEPH_ARGS, radosgw-admin follows --conf)
+if [ -n "${OTTO_CONNECT}" ] && [ -n "${CEPH_ARGS}" ] && [ -n "${CEPH_CONF}" ] &&
+   [ "${CEPH_CONFIG_FILE}" != "${CEPH_CONF}" ]; then
+    echo "CEPH_CONFIG_FILE=${CEPH_CONFIG_FILE} cannot be used with otto -C:" \
+         "otto already selected cluster '${OTTO_CONNECT}'; unset CEPH_CONFIG_FILE" >&2
+    exit 1
+fi
+
 if ! [ "${CEPH_TIMEOUT}" -gt 0 ]; then
     echo "Invalid ceph timeout: ${CEPH_TIMEOUT}" >&1
     usage >&2

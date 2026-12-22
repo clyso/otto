@@ -5,7 +5,6 @@ import errno
 import os
 import rados
 import signal
-import shlex
 import sys
 import time
 
@@ -328,22 +327,32 @@ class Worker(Thread):
 
 
 def ceph_name():
-    """The user in CEPH_ARGS (--name/-n NAME, or --id/--user/-i ID), else None.
+    """The user `ceph` would use from CEPH_ARGS, else None (librados' default).
 
-    librados fixes the user when Rados() is created: conf_parse_env() is too late.
+    Like ceph: CEPH_ARGS split on whitespace, the last --name/-n NAME, else the
+    last --id/--user/-i ID. librados fixes the user when Rados() is created:
+    conf_parse_env() is too late.
     """
-    args = shlex.split(os.environ.get('CEPH_ARGS', ''))
-    for i, a in enumerate(args):
-        opt, eq, val = a.partition('=')
+    name = id_ = None
+    args = os.environ.get('CEPH_ARGS', '').split()
+    i = 0
+    while i < len(args):
+        opt, eq, val = args[i].partition('=')
+        i += 1
+        if opt not in ('--name', '-n', '--id', '--user', '-i'):
+            continue
         if not eq:
-            if i + 1 >= len(args):
+            if i >= len(args):
                 break
-            val = args[i + 1]
+            val = args[i]
+            i += 1
         if opt in ('--name', '-n'):
-            return val
-        if opt in ('--id', '--user', '-i'):
-            return 'client.' + val
-    return None
+            name = val
+        else:
+            id_ = val
+    if name:
+        return name
+    return 'client.' + id_ if id_ else None
 
 
 def main():
@@ -392,7 +401,10 @@ def main():
         f'Running {command} on pool {args.pool} with {args.workers} workers'
     )
 
-    cluster = rados.Rados(conffile="", name=ceph_name())
+    # otto -C sets CEPH_CONF to the conf it checked; without it, '' lets
+    # librados find ceph.conf the way ceph does
+    cluster = rados.Rados(conffile=os.environ.get('CEPH_CONF') or '',
+                          name=ceph_name())
     cluster.conf_parse_env()  # CEPH_ARGS: otto -C sets the keyring and user there
     with cluster:
         ioctx =cluster.open_ioctx(args.pool)

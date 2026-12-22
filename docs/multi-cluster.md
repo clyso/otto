@@ -36,7 +36,8 @@ What `config add` accepts:
   **otto assumes an admin user** (`client.admin` or one with the same caps).
   Another user is passed on to every tool through `CEPH_ARGS`, including the
   scripts that use librados (`upmap-remapped`, `clyso-rados-bulk`,
-  `clyso-rgw-find-missing`), but many commands and toolkit scripts need admin
+  `clyso-rgw-find-missing`): they connect with the conf and user otto selected,
+  never a path or user of their own. Many commands and toolkit scripts need admin
   rights: with fewer caps they fail with "permission denied", and otto never
   falls back to `client.admin`. Support for users with limited rights may come
   later.
@@ -108,8 +109,9 @@ otto exits with the tool's own exit code: 127 if the tool is not found, 126 if
 it cannot be run, 128+N if a signal N ended it. Ctrl+C goes to the tool.
 
 With a cluster selected, `toolkit clyso-ceph-diagnostics-collect` refuses its
-own `-c`/`--ceph-config-file`: `ceph` would follow otto's cluster and
-`radosgw-admin` the other conf, mixing two clusters in one bundle.
+own `-c`/`--ceph-config-file`, and a `CEPH_CONFIG_FILE` set in your shell to
+another conf: `ceph` would follow otto's cluster and `radosgw-admin` the other
+conf, mixing two clusters in one bundle.
 
 **Only tools that read `CEPH_ARGS` or `CEPH_CONF` are pointed at the cluster.**
 `otto exec` runs any command, but a tool that ignores both (for example `ssh`,
@@ -154,6 +156,12 @@ These skip the check, because they do not talk to a cluster: commands that read
 saved files (`checkup -i`, `osd perf -f`, `pg distribution` with both
 `--osd_tree_json` and `--pg_dump_json`), `toolkit` (the list) and
 `toolkit echo`, `help`, `config ...` and `use` (which checks the fsid itself).
+
+A toolkit script's help (`otto toolkit SCRIPT -h`) is not in that list: with a
+cluster selected it checks the fsid too, so it is refused while the monitors do
+not answer. To read a script's help then, use `otto toolkit echo SCRIPT`, which
+shows the script itself and needs no cluster. With no cluster selected (no
+`-C`, `OTTO_CONNECT` or `otto use`), `otto toolkit SCRIPT -h` works as before.
 
 ## Shared name
 
