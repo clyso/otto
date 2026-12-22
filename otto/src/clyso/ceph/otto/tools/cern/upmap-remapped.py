@@ -38,11 +38,49 @@
 # Hacked by: Dan van der Ster <daniel.vanderster@cern.ch>
 
 
-import json, subprocess, sys
+import json, os, subprocess, sys
+
+if '-h' in sys.argv[1:] or '--help' in sys.argv[1:]:  # before any cluster
+  print('usage: upmap-remapped.py [--ignore-backfilling]\n'
+        '\n'
+        'Prints the ceph osd pg-upmap-items commands that make remapped PGs\n'
+        'active+clean; it changes nothing itself (pipe the output to sh).\n'
+        '\n'
+        '  --ignore-backfilling  skip PGs that are actively backfilling')
+  sys.exit(0)
+
+def ceph_name():
+  # The user `ceph` would use from CEPH_ARGS: split on whitespace as Ceph does,
+  # the last --name/-n NAME, else the last --id/--user/-i ID; else None.
+  # librados fixes the user when Rados() is created: conf_parse_env() is too late.
+  name = id_ = None
+  args = os.environ.get('CEPH_ARGS', '').split()
+  i = 0
+  while i < len(args):
+    opt, eq, val = args[i].partition('=')
+    i += 1
+    if opt not in ('--name', '-n', '--id', '--user', '-i'):
+      continue
+    if not eq:
+      if i >= len(args):
+        break
+      val = args[i]
+      i += 1
+    if opt in ('--name', '-n'):
+      name = val
+    else:
+      id_ = val
+  if name:
+    return name
+  return 'client.' + id_ if id_ else None
 
 try:
   import rados
-  cluster = rados.Rados(conffile='/etc/ceph/ceph.conf')
+  # otto -C sets CEPH_CONF to the conf it checked, and CEPH_ARGS for the keyring
+  # and user; without it, '' lets librados find ceph.conf the way ceph does
+  cluster = rados.Rados(conffile=os.environ.get('CEPH_CONF') or '',
+                        name=ceph_name())
+  cluster.conf_parse_env()  # CEPH_ARGS
   cluster.connect()
 except:
   use_shell = True

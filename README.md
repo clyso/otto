@@ -71,6 +71,7 @@ stdout stays valid JSON). The document has the shape
 ## Documentation
 
 - [Development Guide](docs/dev.md)
+- [Multi-Cluster Guide](docs/multi-cluster.md)
 
 ## Support
 

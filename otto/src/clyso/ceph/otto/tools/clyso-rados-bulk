@@ -326,6 +326,35 @@ class Worker(Thread):
         self.ioctx.aio_stat(oid, stat_cb)
 
 
+def ceph_name():
+    """The user `ceph` would use from CEPH_ARGS, else None (librados' default).
+
+    Like ceph: CEPH_ARGS split on whitespace, the last --name/-n NAME, else the
+    last --id/--user/-i ID. librados fixes the user when Rados() is created:
+    conf_parse_env() is too late.
+    """
+    name = id_ = None
+    args = os.environ.get('CEPH_ARGS', '').split()
+    i = 0
+    while i < len(args):
+        opt, eq, val = args[i].partition('=')
+        i += 1
+        if opt not in ('--name', '-n', '--id', '--user', '-i'):
+            continue
+        if not eq:
+            if i >= len(args):
+                break
+            val = args[i]
+            i += 1
+        if opt in ('--name', '-n'):
+            name = val
+        else:
+            id_ = val
+    if name:
+        return name
+    return 'client.' + id_ if id_ else None
+
+
 def main():
     if len(sys.argv) > 1:
         if sys.argv[1] == 'description':
@@ -372,7 +401,12 @@ def main():
         f'Running {command} on pool {args.pool} with {args.workers} workers'
     )
 
-    with rados.Rados(conffile="") as cluster:
+    # otto -C sets CEPH_CONF to the conf it checked; without it, '' lets
+    # librados find ceph.conf the way ceph does
+    cluster = rados.Rados(conffile=os.environ.get('CEPH_CONF') or '',
+                          name=ceph_name())
+    cluster.conf_parse_env()  # CEPH_ARGS: otto -C sets the keyring and user there
+    with cluster:
         ioctx =cluster.open_ioctx(args.pool)
         if args.namespace:
             ioctx.set_namespace(args.namespace)

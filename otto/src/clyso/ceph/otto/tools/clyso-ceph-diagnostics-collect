@@ -6,7 +6,7 @@
 
 CENSORED="${CENSORED:-<CENSORED>}"
 CEPH="${CEPH:-ceph}"
-CEPH_CONFIG_FILE="${CEPH_CONFIG_FILE:-/etc/ceph/ceph.conf}"
+CEPH_CONFIG_FILE="${CEPH_CONFIG_FILE:-${CEPH_CONF:-/etc/ceph/ceph.conf}}"  # otto -C sets CEPH_CONF
 CEPH_TIMEOUT="${CEPH_TIMEOUT:-10}"
 QUERY_INACTIVE_PG="${QUERY_INACTIVE_PG:-N}"
 RADOSGW_ADMIN="${RADOSGW_ADMIN:-radosgw-admin}"
@@ -552,6 +552,12 @@ while true; do
 	    shift 2
 	    ;;
         -c|--ceph-config-file)
+            # otto -C sets CEPH_ARGS, which ceph follows over --conf while
+            # radosgw-admin follows --conf: one bundle would mix two clusters
+            if [ -n "${OTTO_CONNECT}" ] && [ -n "${CEPH_ARGS}" ]; then
+                echo "$1 cannot be used with otto -C: otto already selected cluster '${OTTO_CONNECT}'" >&2
+                exit 1
+            fi
             CEPH_CONFIG_FILE="$2"
             shift 2
             ;;
@@ -622,6 +628,15 @@ while true; do
             ;;
     esac
 done
+
+# otto -C: a CEPH_CONFIG_FILE from the shell would mix two clusters in one
+# bundle, just like -c (ceph follows CEPH_ARGS, radosgw-admin follows --conf)
+if [ -n "${OTTO_CONNECT}" ] && [ -n "${CEPH_ARGS}" ] && [ -n "${CEPH_CONF}" ] &&
+   [ "${CEPH_CONFIG_FILE}" != "${CEPH_CONF}" ]; then
+    echo "CEPH_CONFIG_FILE=${CEPH_CONFIG_FILE} cannot be used with otto -C:" \
+         "otto already selected cluster '${OTTO_CONNECT}'; unset CEPH_CONFIG_FILE" >&2
+    exit 1
+fi
 
 if ! [ "${CEPH_TIMEOUT}" -gt 0 ]; then
     echo "Invalid ceph timeout: ${CEPH_TIMEOUT}" >&1
