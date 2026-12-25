@@ -15,6 +15,8 @@ CEPHFS=
 RANKS=
 LOGDIR=recover_journal_logs
 BACKUP_JOURNAL="${BACKUP_JOURNAL:-}"
+METADATA_POOL=
+: ${NO_BACKUP:=}
 JOURNAL_RESET_COMPAT_FLAGS=
 : ${DRY_RUN:=}
 : ${CONCURRENCY:=}
@@ -39,19 +41,32 @@ usage() {
     echo
     echo "Options:"
     echo
-    echo "  -b | --backup-journal <path>  export journals to <path>.<rank>"
+    echo "  -b | --backup-journal <path>  back the journal of each rank up to"
+    echo "                                <path>.<rank> (default:"
+    echo "                                <log-dir>/journal-backup.<timestamp>);"
+    echo "                                a copy of every journal object in RADOS"
+    echo "                                is always taken, plus a 'journal export'"
+    echo "                                file if the journal can be read"
+    echo "  -B | --no-backup              do not back the journals up; not allowed"
+    echo "                                with --proceed-on-recover-failure or"
+    echo "                                --concurrent"
     echo "  -c | --concurrent <N>         process at most <N> ranks concurrently"
     echo "                                (<N> = 0 means all of them); the journal"
-    echo "                                backup, if requested, is done concurrently"
-    echo "                                as well; implies"
-    echo "                                --proceed-on-recover-failure"
+    echo "                                backup is done concurrently as well;"
+    echo "                                implies --proceed-on-recover-failure"
     echo "  -d | --log-dir <dir>          directory to store logs"
     echo "                                (default: ${LOGDIR})"
     echo "  -f | --proceed-on-recover-failure"
     echo "                                continue to journal reset even if"
-    echo "                                recover_dentries fails"
+    echo "                                recover_dentries fails; everything that"
+    echo "                                is only in the journal is lost then, so"
+    echo "                                this requires the journal backup"
     echo "  -h | --help                   show this help message and exit"
     echo "  -n | --dry-run                log recovery commands without executing them"
+    echo
+    echo "The cephfs-journal-tool on this host must be the same Ceph release as"
+    echo "the MDS daemons of the cluster: a tool from an older release cannot"
+    echo "decode the journal of a newer MDS, and the script refuses to run then."
     echo
 }
 
@@ -82,6 +97,86 @@ set_compat_flags() {
             grep -q 'reset .*--yes-i-really-really-mean-it'; then
         JOURNAL_RESET_COMPAT_FLAGS="--yes-i-really-really-mean-it"
     fi
+}
+
+# Print the major version (e.g. 19 for "ceph version 19.2.7 (...) squid
+# (stable)") of each version string read from stdin, one per line.
+major_versions() {
+    sed -n 's/^ceph version \([0-9][0-9]*\)\..*/\1/p' | sort -u
+}
+
+# Refuse to run with a cephfs-journal-tool of a different Ceph release than
+# the MDS daemons. An older tool does not know the newer journal events and
+# encodings: it skips the events it does not know and aborts on the first
+# inode it cannot decode, and with --proceed-on-recover-failure the journal
+# would then be reset with nothing recovered from it.
+check_tool_version() {
+    local tool_version tool_major daemon_type versions majors
+
+    tool_version=$(cephfs-journal-tool --version 2>/dev/null | head -1) || true
+    tool_major=$(echo "${tool_version}" | major_versions)
+    if [ -z "${tool_major}" ]; then
+        echo "cannot tell the version of cephfs-journal-tool" \
+             "('cephfs-journal-tool --version' printed '${tool_version}')" >&2
+        return 1
+    fi
+
+    # The MDS daemons are what wrote the journal; if none is running
+    # (e.g. they were all stopped for the recovery), compare with the
+    # monitors.
+    for daemon_type in mds mon; do
+        versions=$(ceph versions --format json |
+                       jq -r --arg t "${daemon_type}" '.[$t] // {} | keys[]')
+        test -n "${versions}" && break
+    done
+    majors=$(echo "${versions}" | major_versions)
+
+    if [ -z "${majors}" ]; then
+        echo "cannot tell the version of the cluster ('ceph versions')" >&2
+        return 1
+    fi
+
+    if [ "$(echo "${majors}" | wc -l)" -ne 1 ]; then
+        echo "the ${daemon_type} daemons run different Ceph releases:" >&2
+        echo "${versions}" | sed 's/^/  /' >&2
+        echo "finish (or roll back) the upgrade before recovering the journal" >&2
+        return 1
+    fi
+
+    if [ "${majors}" != "${tool_major}" ]; then
+        echo "cephfs-journal-tool is from a different Ceph release than the" \
+             "${daemon_type} daemons:" >&2
+        echo "  cephfs-journal-tool: ${tool_version}" >&2
+        echo "${versions}" | sed "s/^/  ${daemon_type}: /" >&2
+        echo "install the Ceph ${majors} client tools on this host and re-run" >&2
+        return 1
+    fi
+
+    echo "cephfs-journal-tool: ${tool_version}" >&2
+}
+
+set_metadata_pool() {
+    METADATA_POOL=$(ceph fs ls --format json |
+                        jq -r --arg fs "${CEPHFS}" \
+                           '.[] | select(.name == $fs) | .metadata_pool')
+    test -n "${METADATA_POOL}"
+}
+
+# The journal of rank <rank> is stored in the objects of inode 0x200 + rank
+# (the header is <ino>.00000000).
+journal_ino() {
+    printf '%x' $((0x200 + $1))
+}
+
+check_backup_target() {
+    local rank
+
+    for rank in ${RANKS}; do
+        if [ -e "${BACKUP_JOURNAL}.${rank}" ]; then
+            echo "journal backup ${BACKUP_JOURNAL}.${rank} already exists" >&2
+            return 1
+        fi
+    done
 }
 
 prepare_log_dir() {
@@ -131,14 +226,72 @@ recover_dentries() {
     return 1
 }
 
+# List the metadata pool once: the journal objects of every rank are taken
+# from it. This may take a while for a large metadata pool, but unlike the
+# journal header it does not depend on anything in the journal being
+# readable, and it also finds the objects beyond the write position.
+list_metadata_pool() {
+    run rados_ls \
+        rados -p "${METADATA_POOL}" ls --output "${LOGDIR}/metadata_pool.ls"
+}
+
+copy_journal_objects() {
+    local dir="$1"
+    local obj
+
+    while read -r obj; do
+        rados -p "${METADATA_POOL}" get "${obj}" "${dir}/objects/${obj}"
+    done < "${dir}/objects.list"
+}
+
+# Back the journal of <rank> up to ${BACKUP_JOURNAL}.<rank>/:
+#
+# - objects/: a copy of every journal object in RADOS, the header included.
+#   This works whatever state the journal is in, and the objects can be put
+#   back with 'rados put' as they were;
+# - journal.export: the journal exported with cephfs-journal-tool, which may
+#   be imported with 'cephfs-journal-tool journal import'. A damaged journal
+#   often cannot be exported, so a failure here is only reported.
 backup_journal() {
     local rank="$1"
+    local dir="${BACKUP_JOURNAL}.${rank}"
+    local ino
 
-    echo "Backing journal up for rank ${rank}" >&2
+    echo "Backing journal up for rank ${rank} to ${dir}" >&2
 
-    run journal_export.${rank} \
-        cephfs-journal-tool --rank=${CEPHFS}:${rank} journal export \
-            "${BACKUP_JOURNAL}".${rank}
+    ino=$(journal_ino "${rank}")
+
+    if [ "${DRY_RUN}" != "YES" ]; then
+        mkdir -p "${dir}/objects"
+        grep "^${ino}\." "${LOGDIR}/metadata_pool.ls" | sort \
+             > "${dir}/objects.list" || true
+
+        if ! grep -qx "${ino}.00000000" "${dir}/objects.list"; then
+            echo "journal header ${ino}.00000000 of rank ${rank} not found" \
+                 "in pool ${METADATA_POOL}" >&2
+            return 1
+        fi
+    fi
+
+    run journal_backup.${rank} copy_journal_objects "${dir}"
+
+    if [ "${DRY_RUN}" != "YES" ] &&
+           [ "$(ls "${dir}/objects" | wc -l)" -ne \
+             "$(wc -l < "${dir}/objects.list")" ]; then
+        echo "copied fewer journal objects of rank ${rank} than listed" >&2
+        return 1
+    fi
+
+    if ! run journal_export.${rank} \
+         cephfs-journal-tool --rank=${CEPHFS}:${rank} journal export \
+             "${dir}/journal.export"; then
+        echo "WARNING: could not export the journal of rank ${rank};" \
+             "its objects are backed up in ${dir}/objects" >&2
+    fi
+
+    echo "journal of rank ${rank} backed up to ${dir}; to put it back:" \
+         "for o in \$(cat ${dir}/objects.list); do" \
+         "rados -p ${METADATA_POOL} put \$o ${dir}/objects/\$o; done" >&2
 }
 
 recover_journal() {
@@ -225,7 +378,7 @@ run() {
 # Main
 #
 
-OPTIONS=$(getopt -o b:c:d:fhn --long backup-journal:,concurrent:,log-dir:,proceed-on-recover-failure,help,dry-run -- "$@")
+OPTIONS=$(getopt -o b:Bc:d:fhn --long backup-journal:,no-backup,concurrent:,log-dir:,proceed-on-recover-failure,help,dry-run -- "$@")
 
 eval set -- "$OPTIONS"
 while true; do
@@ -233,6 +386,10 @@ while true; do
         -b|--backup-journal)
             BACKUP_JOURNAL="$2"
             shift 2
+            ;;
+        -B|--no-backup)
+            NO_BACKUP=YES
+            shift
             ;;
         -c|--concurrent)
             CONCURRENCY="$2"
@@ -271,8 +428,6 @@ while true; do
     esac
 done
 
-RECOVERY_STEPS[backup]="BACKING JOURNAL UP TO ${BACKUP_JOURNAL}"
-
 if [ -n "$1" ]; then
     CEPHFS=$1
     shift
@@ -290,16 +445,39 @@ if [ -n "${CONCURRENCY}" ] && ! [ "${CONCURRENCY}" -ge 0 ] 2>/dev/null; then
     exit 1
 fi
 
+if [ "${NO_BACKUP}" = "YES" ]; then
+    if [ -n "${BACKUP_JOURNAL}" ]; then
+        echo "--backup-journal and --no-backup are mutually exclusive" >&2
+        exit 1
+    fi
+    if [ "${PROCEED_ON_RECOVER_FAILURE}" = "YES" ]; then
+        echo "--proceed-on-recover-failure (implied by --concurrent) resets" \
+             "the journal even if nothing could be recovered from it, so it" \
+             "cannot be used with --no-backup" >&2
+        exit 1
+    fi
+fi
+
 RANKS="$@"
 set_ranks
+set_metadata_pool
 
+check_tool_version
 set_compat_flags
+
+if [ "${NO_BACKUP}" != "YES" ]; then
+    : ${BACKUP_JOURNAL:=${LOGDIR}/journal-backup.$(date +%Y%m%d-%H%M%S)}
+    check_backup_target
+fi
+
 prepare_log_dir
 
 trap on_exit EXIT
 
-if [ -n "${BACKUP_JOURNAL}" ]; then
+if [ "${NO_BACKUP}" != "YES" ]; then
+    RECOVERY_STEPS[backup]="BACKING JOURNAL UP TO ${BACKUP_JOURNAL}.<rank>"
     set_recovery_step backup
+    list_metadata_pool
     run_for_ranks backup_journal
 fi
 
