@@ -17,6 +17,7 @@ LOGDIR=recover_journal_logs
 BACKUP_JOURNAL="${BACKUP_JOURNAL:-}"
 METADATA_POOL=
 : ${NO_BACKUP:=}
+: ${ALLOW_NEWER_TOOL:=}
 JOURNAL_RESET_COMPAT_FLAGS=
 : ${DRY_RUN:=}
 : ${CONCURRENCY:=}
@@ -50,6 +51,9 @@ usage() {
     echo "  -B | --no-backup              do not back the journals up; not allowed"
     echo "                                with --proceed-on-recover-failure or"
     echo "                                --concurrent"
+    echo "  -N | --allow-newer-tool       run even if cephfs-journal-tool is from a"
+    echo "                                newer Ceph release than the MDS daemons"
+    echo "                                (see below)"
     echo "  -c | --concurrent <N>         process at most <N> ranks concurrently"
     echo "                                (<N> = 0 means all of them); the journal"
     echo "                                backup is done concurrently as well;"
@@ -67,6 +71,10 @@ usage() {
     echo "The cephfs-journal-tool on this host must be the same Ceph release as"
     echo "the MDS daemons of the cluster: a tool from an older release cannot"
     echo "decode the journal of a newer MDS, and the script refuses to run then."
+    echo "A tool from a newer release is refused as well unless --allow-newer-tool"
+    echo "is given: recover_dentries writes the inodes it recovers into the"
+    echo "directory objects in the tool's encoding, which the older MDS then has"
+    echo "to decode."
     echo
 }
 
@@ -143,13 +151,34 @@ check_tool_version() {
         return 1
     fi
 
-    if [ "${majors}" != "${tool_major}" ]; then
-        echo "cephfs-journal-tool is from a different Ceph release than the" \
+    if [ "${tool_major}" -lt "${majors}" ]; then
+        echo "cephfs-journal-tool is from an older Ceph release than the" \
              "${daemon_type} daemons:" >&2
         echo "  cephfs-journal-tool: ${tool_version}" >&2
         echo "${versions}" | sed "s/^/  ${daemon_type}: /" >&2
         echo "install the Ceph ${majors} client tools on this host and re-run" >&2
         return 1
+    fi
+
+    if [ "${tool_major}" -gt "${majors}" ]; then
+        echo "cephfs-journal-tool is from a newer Ceph release than the" \
+             "${daemon_type} daemons:" >&2
+        echo "  cephfs-journal-tool: ${tool_version}" >&2
+        echo "${versions}" | sed "s/^/  ${daemon_type}: /" >&2
+        if [ "${ALLOW_NEWER_TOOL}" != "YES" ]; then
+            echo "recover_dentries would write the recovered inodes in the" \
+                 "encoding of Ceph ${tool_major}, which the Ceph ${majors} MDS" \
+                 "may fail to decode; install the Ceph ${majors} client tools" \
+                 "on this host, or re-run with --allow-newer-tool if a fix in" \
+                 "the newer tool is needed" >&2
+            return 1
+        fi
+        echo "WARNING: proceeding with the newer tool (--allow-newer-tool);" \
+             "keep the journal backup: if the MDS reports damage in the" \
+             "recovered directories, the recovery can be re-run from it with" \
+             "a matching tool (restoring the journal does not undo what" \
+             "recover_dentries wrote to the directory objects)" >&2
+        return 0
     fi
 
     echo "cephfs-journal-tool: ${tool_version}" >&2
@@ -378,7 +407,7 @@ run() {
 # Main
 #
 
-OPTIONS=$(getopt -o b:Bc:d:fhn --long backup-journal:,no-backup,concurrent:,log-dir:,proceed-on-recover-failure,help,dry-run -- "$@")
+OPTIONS=$(getopt -o b:BNc:d:fhn --long backup-journal:,no-backup,allow-newer-tool,concurrent:,log-dir:,proceed-on-recover-failure,help,dry-run -- "$@")
 
 eval set -- "$OPTIONS"
 while true; do
@@ -389,6 +418,10 @@ while true; do
             ;;
         -B|--no-backup)
             NO_BACKUP=YES
+            shift
+            ;;
+        -N|--allow-newer-tool)
+            ALLOW_NEWER_TOOL=YES
             shift
             ;;
         -c|--concurrent)
